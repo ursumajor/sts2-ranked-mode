@@ -249,6 +249,16 @@ def mount_admin(app: FastAPI, db: Database, settings: Settings, clock: Callable[
             db.execute("DELETE FROM schedules WHERE id = ?", (sid,))
         return redirect(msg=f"Schedule '{row['slug']}' deleted ({dropped} upcoming window(s) removed; past and open ones kept).")
 
+    @app.post("/admin/early-viewing")
+    async def set_early_viewing(request: Request):
+        form, bad = await authed_form(request)
+        if bad:
+            return bad
+        on = first(form, "on") == "1"
+        db.set_meta("early_viewing", "1" if on else "0")
+        return redirect(msg="Finished runs are now viewable before their window closes." if on
+                        else "Runs are now hidden until their window's submit deadline.")
+
     @app.post("/admin/windows")
     async def create_fixed_window(request: Request):
         form, bad = await authed_form(request)
@@ -428,6 +438,7 @@ def mount_admin(app: FastAPI, db: Database, settings: Settings, clock: Callable[
         now = clock()
         win.ensure_recurring_windows(db, settings, now)
         hidden = f"<input type=hidden name=csrf value='{csrf}'>"
+        early = db.get_meta("early_viewing") == "1"
 
         schedules = [dict(r) for r in db.all("SELECT * FROM schedules ORDER BY start_time, slug")]
         sched_rows = ""
@@ -494,6 +505,16 @@ def mount_admin(app: FastAPI, db: Database, settings: Settings, clock: Callable[
   <form method=post action=/admin/logout>{hidden}<button class=link>Log out</button></form></nav></header>
 {f'<p class=ok>{e(msg)}</p>' if msg else ''}{f'<p class=err>{e(err)}</p>' if err else ''}
 <p class=muted>Your timezone: <span class=tz></span>. Recurring schedules are defined in UTC; everything else is shown in your local time.</p>
+
+<h2>Run visibility</h2>
+<form method=post action=/admin/early-viewing class=card>{hidden}
+  <input type=hidden name=on value="{'0' if early else '1'}">
+  <p><b>Early viewing is {'ON' if early else 'off'}.</b> {
+    'Anyone can view finished runs on the leaderboard while their window is still open (spoilers for players who '
+    'haven&#39;t started). The seed and .run downloads stay hidden until the submit deadline.' if early else
+    'Runs become viewable once their window&#39;s submit deadline passes.'}</p>
+  <button>{'Turn off' if early else 'Turn on'}</button>
+</form>
 
 <h2>Recurring schedules</h2>
 <table><thead><tr><th>Name</th><th>Starts</th><th>Open for</th><th>Days</th><th>Characters</th><th>Version</th><th></th></tr></thead>

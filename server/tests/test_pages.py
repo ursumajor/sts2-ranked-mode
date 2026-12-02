@@ -78,3 +78,21 @@ def test_window_in_grace_period_is_not_completed():
     clock.t = int(datetime(2026, 11, 26, 1, 0, tzinfo=timezone.utc).timestamp())  # deadline passed
     assert "daily-2026-11-25" in section(c.get("/").text, "Completed")
     assert "tag completed" in c.get("/windows/daily-2026-11-25").text
+
+
+def test_unsubmitted_runs_stop_counting_as_playing_once_results_are_final():
+    clock = Clock(T)
+    c = client(clock)
+    tok = c.post("/api/v1/register", json={"steam_id": "1", "name": "Alice"}).json()["token"]
+    c.post("/api/v1/runs/start", headers={"Authorization": f"Bearer {tok}"},
+           json={"window_id": "daily-2026-11-25", "game_version": "v", "mod_version": "m"})
+    assert "(+1 playing)" in section(c.get("/").text, "Open now")
+    assert "1 in progress" in c.get("/windows/daily-2026-11-25").text
+    clock.t = int(datetime(2026, 11, 26, 1, 0, tzinfo=timezone.utc).timestamp())  # past the submit deadline
+    assert "playing" not in section(c.get("/").text, "Completed")
+    assert "in progress" not in c.get("/windows/daily-2026-11-25").text
+
+
+def test_home_links_to_mod_download():
+    page = client(Clock(T)).get("/").text
+    assert "href='https://github.com/ursumajor/sts2-ranked-mode/releases/latest'>Download the mod</a>" in page

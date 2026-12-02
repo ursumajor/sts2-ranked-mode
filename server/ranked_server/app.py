@@ -363,7 +363,7 @@ def create_app(settings: Settings | None = None, clock: Callable[[], int] = win.
         win.ensure_recurring_windows(db, settings, now)
         rows = db.all(
             "SELECT w.*,"
-            " (SELECT COUNT(*) FROM runs r WHERE r.window_id = w.id) AS players,"
+            " (SELECT COUNT(*) FROM runs r WHERE r.window_id = w.id AND r.status = 'in_progress') AS in_progress,"
             " (SELECT COUNT(*) FROM runs r WHERE r.window_id = w.id AND r.status = 'finished' AND r.valid = 1) AS finished,"
             " l.name AS leader_name, l.victory AS leader_victory, l.floors AS leader_floors"
             " FROM windows w LEFT JOIN ("
@@ -376,7 +376,11 @@ def create_app(settings: Settings | None = None, clock: Callable[[], int] = win.
             " ORDER BY w.starts_at",
             (now, now, now),
         )
-        return render_home([dict(r) for r in rows], now)
+        return render_home([dict(r) for r in rows], now, mod_url=settings.mod_url)
+
+    def early_viewing() -> bool:
+        """Admin switch: finished runs are viewable before their window's submit deadline."""
+        return db.get_meta("early_viewing") == "1"
 
     def viewer_data(run_id: str, *, public: bool) -> dict | None:
         row = db.one(
@@ -386,7 +390,8 @@ def create_app(settings: Settings | None = None, clock: Callable[[], int] = win.
         )
         if row is None or row["run_json"] is None:
             return None
-        if public and (not row["valid"] or t() < row["submit_deadline"]):
+        seed_public = t() >= row["submit_deadline"]
+        if public and (not row["valid"] or not (seed_public or early_viewing())):
             return None
         meta = {
             "player": row["player_name"],
@@ -397,7 +402,9 @@ def create_app(settings: Settings | None = None, clock: Callable[[], int] = win.
             "run_time": row["run_time"],
             "ascension": row["ascension"],
             "window_id": row["window_id"],
-            "seed": row["window_seed"],
+            # Early viewing shows the run, but the seed stays secret until the deadline (it would let
+            # players who haven't started yet practise the exact run).
+            "seed": row["window_seed"] if seed_public or not public else None,
         }
         if not row["victory"] and not row["abandoned"]:
             meta["killed_by"] = killed_by(row["run_file"])
@@ -459,7 +466,7 @@ def create_app(settings: Settings | None = None, clock: Callable[[], int] = win.
             board = leaderboard(window_id)
         except HTTPException:
             return HTMLResponse(render_not_found(), 404)
-        return render_window(board, t())
+        return render_window(board, t(), early_viewing=early_viewing())
 
     return app
 

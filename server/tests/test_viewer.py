@@ -155,3 +155,40 @@ def test_killed_by_comes_from_run_file():
     assert killed_by(json.dumps({"killed_by_encounter": "NONE.NONE", "killed_by_event": "EVENT.SPIRALING_WHIRLPOOL"})) \
         == "Spiraling Whirlpool"
     assert killed_by(None) == "" and killed_by("not json") == ""
+
+
+def test_admin_early_viewing_toggle_shows_runs_without_seed():
+    c, clock = make_client()
+    tok = c.post("/api/v1/register", json={"steam_id": "1", "name": "Alice"}).json()["token"]
+    auth = {"Authorization": f"Bearer {tok}"}
+    start = c.post("/api/v1/runs/start", headers=auth,
+                   json={"window_id": "daily-2026-11-25", "game_version": "v", "mod_version": "m"}).json()
+    clock.t += 3000
+    run = dict(FIXTURE["run"], rng={"seed": start["seed"]}, start_time=T, run_time=900, win_time=0, num_reloads=0)
+    run["players"] = [dict(run["players"][0], character_id="CHARACTER.IRONCLAD")]
+    floors = sum(len(a) for a in run["map_point_history"])
+    c.post(f"/api/v1/runs/{start['run_id']}/finish", headers=auth, json={
+        "victory": False, "abandoned": False, "score": encode_daily_score(False, floors, 0, 900),
+        "game_version": "v", "mod_version": "m", "run": run})
+    rid = start["run_id"]
+    assert c.get(f"/runs/{rid}/view").status_code == 404
+
+    c.post("/admin/login", data={"key": "k"})
+    admin = c.get("/admin").text
+    assert "Early viewing is off" in admin
+    csrf = admin.split("name=csrf value='")[1].split("'")[0]
+    assert c.post("/admin/early-viewing", data={"csrf": csrf, "on": "1"}).status_code == 303
+    assert "Early viewing is ON" in c.get("/admin").text
+
+    c.cookies.clear()  # the public, not the admin
+    v = c.get(f"/runs/{rid}/viewer.json")
+    assert v.status_code == 200 and v.json()["run"]["seed"] is None
+    assert start["seed"] not in v.text
+    page = c.get("/windows/daily-2026-11-25").text
+    assert f"/runs/{rid}/view" in page and f"/runs/{rid}.run" not in page
+    assert c.get(f"/runs/{rid}.run").status_code == 404  # .run still waits for the deadline
+
+    c.post("/admin/login", data={"key": "k"})
+    c.post("/admin/early-viewing", data={"csrf": csrf, "on": "0"})
+    c.cookies.clear()
+    assert c.get(f"/runs/{rid}/viewer.json").status_code == 404

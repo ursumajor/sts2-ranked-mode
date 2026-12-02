@@ -51,6 +51,9 @@ DEFAULT_CHARACTERS = (
 )
 
 
+DEFAULT_MOD_URL = "https://github.com/ursumajor/sts2-ranked-mode/releases/latest"
+
+
 @dataclass(frozen=True)
 class Settings:
     db_path: str
@@ -68,6 +71,8 @@ class Settings:
     characters: tuple[str, ...] = DEFAULT_CHARACTERS
     # Mark the /admin session cookie Secure (HTTPS only). Turn off only for local http testing.
     cookie_secure: bool = True
+    # Where the home page's "Download the mod" link points.
+    mod_url: str = DEFAULT_MOD_URL
 
     @staticmethod
     def from_env() -> "Settings":
@@ -79,6 +84,7 @@ class Settings:
             submit_grace_minutes=_int_env("RANKED_SUBMIT_GRACE_MINUTES", 180),
             game_version=os.environ.get("RANKED_GAME_VERSION", ""),
             cookie_secure=os.environ.get("RANKED_COOKIE_SECURE", "1") not in ("0", "false", "no"),
+            mod_url=os.environ.get("RANKED_MOD_URL", "").strip() or DEFAULT_MOD_URL,
             characters=tuple(
                 c.strip() for c in os.environ.get("RANKED_CHARACTERS", ",".join(DEFAULT_CHARACTERS)).split(",") if c.strip()
             ),

@@ -66,8 +66,8 @@ def _result(r: dict) -> str:
     return "Victory" if r["victory"] else ("Abandoned" if r["abandoned"] else "Defeat")
 
 
-def render_home(windows: list[dict], now: int) -> str:
-    """windows: dicts with window columns plus players, finished, leader_name, leader_victory, leader_floors."""
+def render_home(windows: list[dict], now: int, *, mod_url: str = "") -> str:
+    """windows: dicts with window columns plus in_progress, finished, leader_name, leader_victory, leader_floors."""
     groups = {"open": [], "grace": [], "upcoming": [], "completed": []}
     for w in windows:
         groups[window_state(w, now)].append(w)
@@ -90,7 +90,8 @@ def render_home(windows: list[dict], now: int) -> str:
         else:
             leader = "<span class=muted>-</span>"
         players = "-" if state == "upcoming" else f"{w['finished']}" + (
-            f" <span class=muted>(+{w['players'] - w['finished']} playing)</span>" if w["players"] > w["finished"] else ""
+            # Runs that were started but never submitted can't finish once results are final.
+            f" <span class=muted>(+{w['in_progress']} playing)</span>" if w["in_progress"] and state in ("open", "grace") else ""
         )
         return (
             f"<tr><td>{_tag(state)}</td>"
@@ -107,7 +108,7 @@ def render_home(windows: list[dict], now: int) -> str:
         )
 
     body = f"""
-<header><h1>STS2 Ranked</h1></header>
+<header><h1>STS2 Ranked</h1>{f"<a class=download href='{e(mod_url)}'>Download the mod</a>" if mod_url else ""}</header>
 {section("Open now", groups["open"] + groups["grace"], "No run is open right now.")}
 {section("Upcoming", groups["upcoming"], "Nothing scheduled yet.")}
 {section("Completed", groups["completed"], "No completed runs yet.")}
@@ -115,16 +116,17 @@ def render_home(windows: list[dict], now: int) -> str:
     return _page("STS2 Ranked", body)
 
 
-def render_window(board: dict, now: int) -> str:
+def render_window(board: dict, now: int, *, early_viewing: bool = False) -> str:
     w = board["window"]
     state = window_state(w, now)
     rows = ""
-    files_public = "seed" in w  # the .run file contains the seed, so it's only offered once that is public
+    seed_public = "seed" in w  # the .run file contains the seed, so it's only offered once that is public
+    files_public = seed_public or early_viewing
     for r in board["entries"]:
         file_cell = ""
         if files_public:
             view = f"<a href='/runs/{e(r['run_id'])}/view'>View</a>"
-            dl = f" · <a href='/runs/{e(r['run_id'])}.run'>.run</a>" if r.get("has_run_file") else ""
+            dl = f" · <a href='/runs/{e(r['run_id'])}.run'>.run</a>" if r.get("has_run_file") and seed_public else ""
             file_cell = f"<td>{view}{dl}</td>"
         rows += (
             f"<tr><td class=n>{r['rank']}</td><td>{e(r['player'])}</td><td>{_result(r)}</td>"
@@ -145,7 +147,7 @@ def render_window(board: dict, now: int) -> str:
 <p><a href="/">← All runs</a></p>
 <h1>{e(w['id'])} {_tag(state)}</h1>
 <p class=muted>{e(_character(w.get('character')))} · {_time(w['starts_at'])} → {_time(w['ends_at'])}<br>
-{when} · {board['in_progress']} in progress{seed}</p>
+{when}{f" · {board['in_progress']} in progress" if state != "completed" else ""}{seed}</p>
 <table><thead><tr><th class=n>#</th><th>Player</th><th>Result</th><th class=n>Floors</th>
 <th class=n>Time</th>{"<th>Run</th>" if files_public else ""}</tr></thead><tbody>{rows}</tbody></table>
 """
@@ -168,7 +170,8 @@ CSS = """
 --gold:#c9a84c;--blue:#7ec8e3;--ok:#5cb85c;--bad:#e05c5c}
 *{box-sizing:border-box}
 body{font:15px/1.5 'Segoe UI',system-ui,sans-serif;color:var(--fg);background:var(--bg);max-width:960px;margin:2rem auto;padding:0 1rem}
-header{border-bottom:1px solid #c9a84c44;padding-bottom:.6rem;margin-bottom:.5rem}
+header{border-bottom:1px solid #c9a84c44;padding-bottom:.6rem;margin-bottom:.5rem;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem}
+a.download{border:1px solid var(--gold);border-radius:6px;padding:.3rem .8rem;font-size:.9rem} a.download:hover{background:#c9a84c22;text-decoration:none}
 h1{margin:.2rem 0;font-size:1.6rem;color:var(--gold);font-weight:normal;text-shadow:0 0 20px #c9a84c55}
 h2{font-size:.85rem;margin:2rem 0 .5rem;color:var(--gold);text-transform:uppercase;letter-spacing:1px;font-weight:600}
 table{width:100%;border-collapse:separate;border-spacing:0;margin:.5rem 0;background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden}

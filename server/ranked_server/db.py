@@ -112,5 +112,13 @@ class Database:
         with self.lock:
             return self._conn.execute(sql, params).fetchall()
 
+    def get_meta(self, key: str) -> str | None:
+        row = self.one("SELECT value FROM meta WHERE key = ?", (key,))
+        return row["value"] if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                     (key, value))
+
     def close(self) -> None:
         self._conn.close()
