@@ -276,7 +276,7 @@ internal static class DreadScreenPatches
                 long closes = RankedSession.WindowEndsAt - now;
                 panel.Text = (result.Victory ? "VICTORY" : "DEFEAT")
                     + $"\nFloor {result.Floors} · Act {result.Act}\n\n"
-                    + (closes > 0 ? $"Ranked closes in {Countdown(closes)}" : "Ranked window closed");
+                    + (closes > 0 ? $"Closes in {Countdown(closes)}" : "Window closed");
                 return;
             }
             if (RankedSession.Notice != null)
