@@ -51,7 +51,8 @@ internal static class RankedFlow
                 RankedUi.Popup("Ranked is closed", "No ranked window is scheduled right now.");
                 return;
             }
-            if (window != null && WhyCantPlay(window) is { } problem)
+            var result = window != null ? RankedResult.FromJson(window["your_run"]) : null;
+            if (window != null && result == null && WhyCantPlay(window) is { } problem)
             {
                 RankedUi.Popup(problem.Title, problem.Body);
                 return;
@@ -65,7 +66,13 @@ internal static class RankedFlow
             {
                 return;
             }
-            if (window != null)
+            if (result != null)
+            {
+                // Already played this window: show the result and a Share button.
+                RankedSession.BeginResultScreen(window!["id"]!.GetValue<string>(), window["character"]!.GetValue<string>(),
+                    window["ends_at"]!.GetValue<long>(), offset, result);
+            }
+            else if (window != null)
             {
                 RankedSession.BeginScreen(
                     window["id"]!.GetValue<string>(),
@@ -139,6 +146,13 @@ internal static class RankedFlow
                     Patches.DreadScreenPatches.ApplyRankedUi(screen);
                 }
                 RankedSession.RetryAt = RankedSession.ServerNow + 5;
+                return;
+            }
+            if (RankedResult.FromJson(window["your_run"]) is { } result)
+            {
+                RankedSession.BeginResultScreen(window["id"]!.GetValue<string>(), window["character"]!.GetValue<string>(),
+                    window["ends_at"]!.GetValue<long>(), offset, result);
+                Patches.DreadScreenPatches.ApplyRankedUi(screen);
                 return;
             }
             if (WhyCantPlay(window) is { } problem)

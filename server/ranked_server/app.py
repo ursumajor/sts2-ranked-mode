@@ -109,10 +109,22 @@ def create_app(settings: Settings | None = None, clock: Callable[[], int] = win.
         if not x_admin_key or not secrets.compare_digest(x_admin_key, settings.admin_key):
             raise HTTPException(403, "bad admin key")
 
-    def run_summary(row) -> dict | None:
+    def run_summary(row, player: dict | None = None) -> dict | None:
         if row is None:
             return None
-        return {"id": row["id"], "status": row["status"], "started_at": row["started_at"]}
+        out = {"id": row["id"], "status": row["status"], "started_at": row["started_at"]}
+        if row["status"] == "finished":
+            # What the mod shows on its result screen and puts in the share text.
+            history = (json.loads(row["run_json"]) or {}).get("map_point_history") if row["run_json"] else None
+            out.update({
+                "victory": bool(row["victory"]),
+                "abandoned": bool(row["abandoned"]),
+                "floors": row["floors"] or 0,
+                "act": max(1, len(history or [])),
+                "player_name": player["name"] if player else None,
+                "view_url": f"/runs/{row['id']}/view",
+            })
+        return out
 
     # ---------- public / player API ----------
 
@@ -131,7 +143,7 @@ def create_app(settings: Settings | None = None, clock: Callable[[], int] = win.
             row = db.one(
                 "SELECT * FROM runs WHERE window_id = ? AND player_id = ?", (current["id"], player["id"])
             )
-            out["current_window"]["your_run"] = run_summary(row)
+            out["current_window"]["your_run"] = run_summary(row, player)
         return out
 
     @app.post(API + "/register", status_code=201)

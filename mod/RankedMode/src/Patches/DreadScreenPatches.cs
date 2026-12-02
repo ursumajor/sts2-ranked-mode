@@ -23,6 +23,7 @@ namespace RankedMode.Patches;
 /// - while no window is open, the screen shows a large countdown to the next one (Embark hidden, Back works)
 ///   and switches to the open state by itself when it opens;
 /// - while open, a small countdown shows when the window closes;
+/// - after the player has finished their run in the open window, it shows their result and a Share button;
 /// - the rotating-character option never begins a rotation;
 /// - the player's Dread preferences and rotation progress aren't touched;
 /// - Embark first fetches the secret seed from the server;
@@ -46,6 +47,8 @@ internal static class DreadScreenPatches
 
     private const string CountdownName = "RankedCountdown";   // small, top centre, while open
     private const string ClosedPanelName = "RankedClosedPanel"; // large, centred, while closed
+    private const string ShareButtonName = "RankedShareButton"; // under the result, after the player's run
+    private static readonly Color Gold = new(0.95f, 0.82f, 0.45f);
 
     // Nodes hidden for ranked, with their visibility before we touched them, so normal Dread gets them back.
     private static readonly Dictionary<Control, bool> _hidden = new();
@@ -67,6 +70,9 @@ internal static class DreadScreenPatches
     {
         var countdown = Label(screen, CountdownName, 20);
         var closedPanel = Label(screen, ClosedPanelName, 40);
+        var share = ShareButton(screen);
+        share.Visible = RankedSession.ScreenActive && RankedSession.Result != null;
+        share.Text = "Share";
         Layout(screen);
         _lastShownSecond = -1;
         if (!RankedSession.ScreenActive)
@@ -125,7 +131,7 @@ internal static class DreadScreenPatches
         }
         var label = new Label { Name = name, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
         label.AddThemeFontSizeOverride("font_size", size);
-        label.AddThemeColorOverride("font_color", new Color(0.95f, 0.82f, 0.45f));
+        label.AddThemeColorOverride("font_color", Gold);
         label.AddThemeColorOverride("font_outline_color", Colors.Black);
         label.AddThemeConstantOverride("outline_size", size / 4);
         label.AddThemeConstantOverride("line_spacing", size / 5);
@@ -133,6 +139,57 @@ internal static class DreadScreenPatches
         label.Visible = false;
         screen.AddChild(label);
         return label;
+    }
+
+    private static Button ShareButton(NDreadScreen screen)
+    {
+        if (screen.GetNodeOrNull<Button>(ShareButtonName) is { } existing)
+        {
+            return existing;
+        }
+        var button = new Button { Name = ShareButtonName, Text = "Share", Visible = false, FocusMode = Control.FocusModeEnum.All };
+        button.AddThemeFontSizeOverride("font_size", 28);
+        foreach (string c in new[] { "font_color", "font_focus_color" })
+        {
+            button.AddThemeColorOverride(c, Gold);
+        }
+        button.AddThemeColorOverride("font_hover_color", Colors.White);
+        button.AddThemeColorOverride("font_pressed_color", Colors.White);
+        button.AddThemeColorOverride("font_outline_color", Colors.Black);
+        button.AddThemeConstantOverride("outline_size", 6);
+        StyleBoxFlat Box(Color bg, Color border) => new()
+        {
+            BgColor = bg, BorderColor = border,
+            BorderWidthLeft = 3, BorderWidthTop = 3, BorderWidthRight = 3, BorderWidthBottom = 3,
+            CornerRadiusTopLeft = 10, CornerRadiusTopRight = 10, CornerRadiusBottomLeft = 10, CornerRadiusBottomRight = 10,
+        };
+        var navy = new Color(26 / 255f, 26 / 255f, 46 / 255f, 0.92f);
+        button.AddThemeStyleboxOverride("normal", Box(navy, Gold));
+        button.AddThemeStyleboxOverride("focus", Box(navy, Colors.White));
+        button.AddThemeStyleboxOverride("hover", Box(navy.Lightened(0.15f), Colors.White));
+        button.AddThemeStyleboxOverride("pressed", Box(navy.Darkened(0.2f), Gold));
+        button.Pressed += () => CopyShareText(button);
+        screen.AddChild(button);
+        return button;
+    }
+
+    private static void CopyShareText(Button button)
+    {
+        if (RankedSession.Result is not { } result)
+        {
+            return;
+        }
+        string text = result.ShareText();
+        DisplayServer.ClipboardSet(text);
+        Log.Info("[RankedMode] Copied share text to the clipboard.");
+        button.Text = "Copied!";
+        button.GetTree().CreateTimer(2.0).Timeout += () =>
+        {
+            if (GodotObject.IsInstanceValid(button))
+            {
+                button.Text = "Share";
+            }
+        };
     }
 
     /// <summary>
@@ -155,6 +212,12 @@ internal static class DreadScreenPatches
         {
             panel.Position = Vector2.Zero;
             panel.Size = area;
+        }
+        if (screen.GetNodeOrNull<Button>(ShareButtonName) is { } share)
+        {
+            var size = new Vector2(240, 64);
+            share.Size = size;
+            share.Position = new Vector2((area.X - size.X) / 2, area.Y / 2 + 150);
         }
     }
 
@@ -208,6 +271,14 @@ internal static class DreadScreenPatches
             {
                 return;
             }
+            if (RankedSession.Result is { } result)
+            {
+                long closes = RankedSession.WindowEndsAt - now;
+                panel.Text = (result.Victory ? "VICTORY" : "DEFEAT")
+                    + $"\nFloor {result.Floors} · Act {result.Act}\n\n"
+                    + (closes > 0 ? $"Ranked closes in {Countdown(closes)}" : "Ranked window closed");
+                return;
+            }
             if (RankedSession.Notice != null)
             {
                 panel.Text = $"RANKED\n{RankedSession.Notice}";
@@ -235,7 +306,7 @@ internal static class DreadScreenPatches
             return;
         }
         long now = RankedSession.ServerNow;
-        if (RankedSession.Closed && now >= RankedSession.OpensAt && RankedSession.Notice == null
+        if (RankedSession.Closed && RankedSession.Result == null && now >= RankedSession.OpensAt && RankedSession.Notice == null
             && !RankedSession.Refreshing && now >= RankedSession.RetryAt)
         {
             RankedSession.Refreshing = true;
@@ -260,6 +331,10 @@ internal static class DreadScreenPatches
             {
                 label.Visible = false;
             }
+        }
+        if (__instance.GetNodeOrNull<Button>(ShareButtonName) is { } share)
+        {
+            share.Visible = false;
         }
         RestoreHidden();
         // Buttons we disabled are re-enabled by the base game's OnSubmenuOpened next time.

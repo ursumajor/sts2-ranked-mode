@@ -47,6 +47,19 @@ internal static class RankedSession
 
     public static long ServerNow => DateTimeOffset.UtcNow.ToUnixTimeSeconds() + ServerOffset;
 
+    /// <summary>
+    /// Set when the player has already finished their run in the open window: the screen shows their result
+    /// and a Share button instead of Embark (uses the closed layout, with no countdown to an opening).
+    /// </summary>
+    public static RankedResult? Result { get; private set; }
+
+    public static void BeginResultScreen(string windowId, string character, long endsAt, long serverOffset, RankedResult result)
+    {
+        BeginScreen(windowId, character, endsAt, serverOffset);
+        Closed = true;
+        Result = result;
+    }
+
     public static void BeginClosedScreen(string character, long opensAt, long serverOffset)
     {
         BeginScreen(windowId: "", character, endsAt: 0, serverOffset);
@@ -60,6 +73,7 @@ internal static class RankedSession
         Closed = false;
         OpensAt = 0;
         Notice = null;
+        Result = null;
         Refreshing = false;
         RetryAt = 0;
         WindowId = windowId;
@@ -76,11 +90,38 @@ internal static class RankedSession
         ScreenActive = false;
         Closed = false;
         Notice = null;
+        Result = null;
         Refreshing = false;
         WindowId = null;
         Character = null;
         SecretSeed = null;
         EmbarkInFlight = false;
         BypassEmbarkPatch = false;
+    }
+}
+
+/// <summary>The player's finished run in the current window, as the server scored it.</summary>
+internal sealed record RankedResult(bool Victory, int Floors, int Act, string? PlayerName, string ViewUrl)
+{
+    public static RankedResult? FromJson(System.Text.Json.Nodes.JsonNode? run)
+    {
+        if (run == null || run["status"]?.GetValue<string>() != "finished" || run["view_url"] == null)
+        {
+            return null;
+        }
+        string url = run["view_url"]!.GetValue<string>();
+        return new RankedResult(
+            run["victory"]?.GetValue<bool>() ?? false,
+            run["floors"]?.GetValue<int>() ?? 0,
+            run["act"]?.GetValue<int>() ?? 1,
+            run["player_name"]?.GetValue<string>(),
+            url.StartsWith("http") ? url : RankedConfig.ServerUrl + url);
+    }
+
+    public string ShareText()
+    {
+        string who = string.IsNullOrWhiteSpace(PlayerName) ? "I" : PlayerName!;
+        string what = Victory ? "slayed the spire" : $"got to floor {Floors} in act {Act}";
+        return $"{who} {what} in today's ranked run. How high can you get? {ViewUrl}";
     }
 }

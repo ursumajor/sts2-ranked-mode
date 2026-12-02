@@ -134,6 +134,12 @@ def test_full_run_and_leaderboard(client, clock):
     res = finish(client, b, rb["run_id"], make_run(rb["seed"], floors=(17, 17, 10), victory=True), victory=True).json()
     assert res["valid"] and res["rank"] == 1
 
+    mine = client.get("/api/v1/status", headers=a).json()["current_window"]["your_run"]
+    assert mine["status"] == "finished" and not mine["victory"] and not mine["abandoned"]
+    assert (mine["floors"], mine["act"], mine["player_name"]) == (27, 2, "Alice")
+    assert mine["view_url"] == f"/runs/{ra['run_id']}/view"
+    assert client.get("/api/v1/status", headers=b).json()["current_window"]["your_run"]["victory"] is True
+
     board = client.get("/api/v1/leaderboard").json()
     assert [e["player"] for e in board["entries"]] == ["Bob", "Alice"]
     assert "seed" not in board["window"]
