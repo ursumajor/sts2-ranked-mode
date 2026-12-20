@@ -216,6 +216,14 @@ function renderMap(act) {
       stroke: on ? '#c9a84c' : '#444', 'stroke-width': on ? 2.5 : 1.5, 'stroke-linecap': 'round' }));
   }));
   svg.appendChild(edges);
+  // Winged Boots flights: path steps that don't follow a map line, drawn dashed.
+  (act.flights || []).forEach(([from, to]) => {
+    const a = byId[from], b = byId[to]; if (!a || !b) return;
+    const line = svgEl('line', { x1: nx(a), y1: ny(a), x2: nx(b), y2: ny(b), stroke: '#c9a84c', 'stroke-width': 2.5,
+      'stroke-dasharray': '6 5', 'stroke-linecap': 'round', opacity: '0.8' });
+    line.appendChild(svgEl('title', {})).textContent = 'Flew here (Winged Boots)';
+    svg.appendChild(line);
+  });
 
   act.nodes.forEach(n => {
     const r = room(n.type);

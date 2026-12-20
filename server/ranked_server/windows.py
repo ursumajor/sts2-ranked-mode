@@ -7,6 +7,7 @@ import secrets
 import time
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from .config import DEFAULT_CHARACTERS, Settings
 from .db import Database
@@ -54,12 +55,13 @@ def create_window(
     character_pool: Sequence[str] | None = None,
     submit_grace_minutes: int | None = None,
     schedule_id: int | None = None,
+    early_view: bool = False,
 ) -> dict:
     grace = settings.submit_grace_minutes if submit_grace_minutes is None else submit_grace_minutes
     pool = list(character_pool or settings.characters)
     db.execute(
         "INSERT INTO windows (id, kind, starts_at, ends_at, submit_deadline, seed, setup_key, game_version, character,"
-        " schedule_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " schedule_id, early_view, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             window_id,
             kind,
@@ -71,6 +73,7 @@ def create_window(
             game_version or None,
             character or secrets.choice(pool),
             schedule_id,
+            1 if early_view else 0,
             now(),
         ),
     )
@@ -119,17 +122,27 @@ def schedule_pool(schedule: dict, settings: Settings) -> list[str]:
     return list(settings.characters)
 
 
+def schedule_zone(schedule: dict) -> ZoneInfo | timezone:
+    """The time zone a schedule's start time and weekdays are written in (UTC for older schedules)."""
+    return ZoneInfo(schedule["timezone"]) if schedule.get("timezone") else timezone.utc
+
+
+def schedule_start(schedule: dict, day) -> int:
+    """When the schedule's window on local date `day` starts, as a UTC timestamp."""
+    hour, minute = (int(p) for p in schedule["start_time"].split(":"))
+    return int(datetime(day.year, day.month, day.day, hour, minute, tzinfo=schedule_zone(schedule)).timestamp())
+
+
 def ensure_recurring_windows(db: Database, settings: Settings, at: int | None = None) -> None:
-    """Lazily create each enabled schedule's windows for yesterday, today and tomorrow (UTC).
+    """Lazily create each enabled schedule's windows for yesterday, today and tomorrow (in the schedule's zone).
 
     Seeds and characters are fixed at creation time; seeds stay secret until a player starts a run.
     A window is skipped if it would overlap an existing one (another schedule's, or a fixed window).
     """
     at = now() if at is None else at
-    today = datetime.fromtimestamp(at, tz=timezone.utc).date()
     with db.lock:
         for schedule in [dict(r) for r in db.all("SELECT * FROM schedules WHERE enabled = 1 ORDER BY id")]:
-            hour, minute = (int(p) for p in schedule["start_time"].split(":"))
+            today = datetime.fromtimestamp(at, tz=schedule_zone(schedule)).date()
             for offset in (-1, 0, 1):
                 day = today + timedelta(days=offset)
                 if str(day.weekday()) not in schedule["weekdays"]:
@@ -137,7 +150,7 @@ def ensure_recurring_windows(db: Database, settings: Settings, at: int | None = 
                 window_id = f"{schedule['slug']}-{day.isoformat()}"
                 if db.one("SELECT 1 FROM windows WHERE id = ?", (window_id,)):
                     continue
-                start = int(datetime(day.year, day.month, day.day, hour, minute, tzinfo=timezone.utc).timestamp())
+                start = schedule_start(schedule, day)
                 end = start + schedule["duration_minutes"] * 60
                 if overlapping(db, start, end):
                     continue
@@ -152,6 +165,7 @@ def ensure_recurring_windows(db: Database, settings: Settings, at: int | None = 
                     character_pool=schedule_pool(schedule, settings),
                     submit_grace_minutes=schedule["submit_grace_minutes"],
                     schedule_id=schedule["id"],
+                    early_view=bool(schedule.get("early_view")),
                 )
 
 

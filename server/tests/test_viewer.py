@@ -157,7 +157,7 @@ def test_killed_by_comes_from_run_file():
     assert killed_by(None) == "" and killed_by("not json") == ""
 
 
-def test_admin_early_viewing_toggle_shows_runs_without_seed():
+def test_per_window_early_viewing_shows_runs_without_seed():
     c, clock = make_client()
     tok = c.post("/api/v1/register", json={"steam_id": "1", "name": "Alice"}).json()["token"]
     auth = {"Authorization": f"Bearer {tok}"}
@@ -175,10 +175,12 @@ def test_admin_early_viewing_toggle_shows_runs_without_seed():
 
     c.post("/admin/login", data={"key": "k"})
     admin = c.get("/admin").text
-    assert "Early viewing is off" in admin
+    assert "action='/admin/windows/daily-2026-11-25/early-viewing'" in admin and "After deadline</button>" in admin
     csrf = admin.split("name=csrf value='")[1].split("'")[0]
-    assert c.post("/admin/early-viewing", data={"csrf": csrf, "on": "1"}).status_code == 303
-    assert "Early viewing is ON" in c.get("/admin").text
+    assert c.post("/admin/windows/daily-2026-11-25/early-viewing", data={"csrf": csrf, "on": "1"}).status_code == 303
+    assert "Early</button>" in c.get("/admin").text
+    # Only that window: tomorrow's stays hidden.
+    assert c.get("/admin").text.count("Early</button>") == 1
 
     c.cookies.clear()  # the public, not the admin
     v = c.get(f"/runs/{rid}/viewer.json")
@@ -189,6 +191,48 @@ def test_admin_early_viewing_toggle_shows_runs_without_seed():
     assert c.get(f"/runs/{rid}.run").status_code == 404  # .run still waits for the deadline
 
     c.post("/admin/login", data={"key": "k"})
-    c.post("/admin/early-viewing", data={"csrf": csrf, "on": "0"})
+    c.post("/admin/windows/daily-2026-11-25/early-viewing", data={"csrf": csrf, "on": "0"})
     c.cookies.clear()
     assert c.get(f"/runs/{rid}/viewer.json").status_code == 404
+
+
+def test_global_early_viewing_migrates_to_open_windows(tmp_path):
+    from ranked_server.db import Database
+    path = str(tmp_path / "old.db")
+    old = Database(path)
+    old.execute("ALTER TABLE windows DROP COLUMN early_view")
+    now = int(datetime.now(timezone.utc).timestamp())
+    for wid, deadline in (("past", now - 60), ("open", now + 3600)):
+        old.execute("INSERT INTO windows (id, kind, starts_at, ends_at, submit_deadline, seed, setup_key, created_at)"
+                    " VALUES (?, 'manual', 0, 1, ?, 'S', 'K', 0)", (wid, deadline))
+    old.set_meta("early_viewing", "1")
+    old.close()
+    db = Database(path)
+    assert {r["id"]: r["early_view"] for r in db.all("SELECT id, early_view FROM windows")} == {"past": 0, "open": 1}
+    assert db.get_meta("early_viewing") is None
+
+
+def test_winged_boots_flight_keeps_logged_path_exact():
+    run = FIXTURE["run"]
+    m = FIXTURE["window_maps"]["0"]["map"]
+    path = build_viewer(run, None, FIXTURE["window_maps"], {})["acts"][0]["path"]
+    coords = [tuple(int(x) for x in p.split(",")) for p in path]
+    # Fly from the room on row 3 to a different room on row 4 that isn't one of its children.
+    from ranked_server.viewer import ActMap
+    am = ActMap(m)
+    k = 3
+    off = next(c for c in am.row_after(coords[k]) if c not in am.points[coords[k]]["children"])
+    flown = coords[:k + 1] + [off]
+    log = {"acts": {"0": {"map": m, "visited": [{"col": c[0], "row": c[1]} for c in flown]}}}
+    act = build_viewer(run, log, None, {})["acts"][0]
+    assert act["quality"] == "exact" and act["flights"] == [[f"{coords[k][0]},{coords[k][1]}", f"{off[0]},{off[1]}"]]
+    # Skipping a row is still rejected.
+    log["acts"]["0"]["visited"] = [{"col": c[0], "row": c[1]} for c in coords[:3] + coords[4:6]]
+    assert build_viewer(run, log, None, {})["acts"][0]["quality"] != "exact"
+
+
+def test_reconstruction_uses_flights_only_with_winged_boots():
+    from ranked_server.viewer import ActMap
+    am = ActMap(FIXTURE["window_maps"]["0"]["map"])
+    types = [e["map_point_type"] for e in FIXTURE["run"]["map_point_history"][0]]
+    assert am.match_paths(types, max_flights=0) and not any(am.flights(p) for p in am.match_paths(types, max_flights=3))

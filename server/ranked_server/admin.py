@@ -6,8 +6,9 @@ Log in with RANKED_ADMIN_KEY, then manage recurring schedules and fixed one-off 
   key logs everyone out.
 - Every form carries a CSRF token derived from the session.
 - Failed logins are rate-limited per client IP (Cloudflare's CF-Connecting-IP when present).
-- Times are stored and validated in UTC. The page's small script shows them in the browser's local time and
-  converts the fixed-window inputs from local time.
+- Window times are stored as UTC timestamps. The page's small script shows them in the browser's local time and
+  converts the fixed-window inputs from local time. Each recurring schedule has its own IANA time zone
+  (defaulting to the browser's), so its windows follow that zone's local time across DST changes.
 """
 
 from __future__ import annotations
@@ -18,9 +19,11 @@ import html
 import json
 import time
 import uuid
+from datetime import date, datetime, timedelta
 from collections import defaultdict, deque
 from typing import Callable
 from urllib.parse import parse_qs, urlencode
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -38,6 +41,45 @@ MAX_FORM_BYTES = 64 * 1024
 
 e = html.escape
 json_loads = json.loads
+
+
+# The time zone dropdown: one zone per standard UTC offset, normally the biggest city on it. Where that city
+# doesn't follow the same daylight saving as the region most players live in, the zone people expect wins
+# (Chicago/Denver rather than Mexico City/Phoenix, Paris rather than Lagos), so schedules shift with DST.
+TIME_ZONES = [
+    "Pacific/Pago_Pago", "Pacific/Honolulu", "America/Anchorage", "America/Los_Angeles", "America/Denver",
+    "America/Chicago", "America/New_York", "America/Caracas", "America/St_Johns", "America/Sao_Paulo",
+    "America/Noronha", "Atlantic/Azores", "Europe/London", "Europe/Paris", "Africa/Cairo", "Europe/Istanbul",
+    "Asia/Tehran", "Asia/Dubai", "Asia/Kabul", "Asia/Karachi", "Asia/Kolkata", "Asia/Kathmandu", "Asia/Dhaka",
+    "Asia/Yangon", "Asia/Jakarta", "Asia/Shanghai", "Asia/Tokyo", "Australia/Adelaide", "Australia/Sydney",
+    "Pacific/Noumea", "Pacific/Auckland", "Pacific/Tongatapu",
+]
+
+
+def _standard_offset(zone: str) -> int:
+    """Minutes east of UTC outside daylight saving (the smaller of the January and July offsets)."""
+    tz = ZoneInfo(zone)
+    return min(int(datetime(2026, m, 1, tzinfo=tz).utcoffset().total_seconds() // 60) for m in (1, 7))
+
+
+def _zone_label(zone: str) -> str:
+    off = _standard_offset(zone)
+    city = zone.split("/")[-1].replace("_", " ")
+    sign = "+" if off >= 0 else "−"
+    return f"UTC{sign}{abs(off) // 60:02d}:{abs(off) % 60:02d} {city}" if zone != "UTC" else "UTC"
+
+
+ZONE_OPTIONS = [(z, _standard_offset(z), _zone_label(z)) for z in TIME_ZONES]
+
+
+def _duration(minutes: int) -> str:
+    h, m = divmod(minutes, 60)
+    return f"{h}h {m:02d}m" if h else f"{m}m"
+
+
+def _hm(minutes: int) -> str:
+    minutes %= 1440
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
 def _pretty_character(model_id: str | None) -> str:
@@ -126,6 +168,41 @@ def mount_admin(app: FastAPI, db: Database, settings: Settings, clock: Callable[
             raise ValueError("Game version is too long.")
         return v or None
 
+    def parse_hm(form, key: str, label: str, max_hours: int) -> int:
+        """Minutes from a pair of hour/minute number boxes (key_h, key_m)."""
+        h, m = first(form, key + "_h") or "0", first(form, key + "_m") or "0"
+        if not (h.isdigit() and m.isdigit() and int(h) <= max_hours and int(m) <= 59):
+            raise ValueError(f"{label}: hours must be 0–{max_hours} and minutes 0–59.")
+        return int(h) * 60 + int(m)
+
+    def parse_time(form, key: str, label: str) -> str:
+        """A time of day, HH:MM: from hour/minute boxes, or a plain HH:MM field."""
+        if key in form:
+            v = first(form, key)
+            if not win.TIME_PATTERN.match(v):
+                raise ValueError(f"{label} time must be HH:MM.")
+            return v
+        return _hm(parse_hm(form, key, label + " time", 23))
+
+    def parse_tz(form) -> str:
+        tz = first(form, "timezone") or "UTC"
+        try:
+            if len(tz) > 64 or ".." in tz:
+                raise ValueError
+            ZoneInfo(tz)
+        except (ValueError, ZoneInfoNotFoundError):
+            raise ValueError(f"Unknown time zone '{tz}'.")
+        return tz
+
+    def parse_local_moment(form, prefix: str, label: str, tz: str) -> int:
+        """A date box plus hour/minute boxes, in time zone tz, as a UTC timestamp."""
+        try:
+            day = date.fromisoformat(first(form, prefix + "_date"))
+        except ValueError:
+            raise ValueError(f"{label} date is missing or invalid.")
+        hm = parse_time(form, prefix + "_time", label)
+        return int(datetime(day.year, day.month, day.day, int(hm[:2]), int(hm[3:]), tzinfo=ZoneInfo(tz)).timestamp())
+
     def parse_schedule(form, *, new: bool) -> dict:
         out: dict = {}
         if new:
@@ -133,12 +210,19 @@ def mount_admin(app: FastAPI, db: Database, settings: Settings, clock: Callable[
             if not win.SLUG_PATTERN.match(slug):
                 raise ValueError("Name must be 1–32 lowercase letters, digits or dashes (it prefixes window ids).")
             out["slug"] = slug
-        start = first(form, "start_time")
-        if not win.TIME_PATTERN.match(start):
-            raise ValueError("Start time must be HH:MM (UTC).")
-        out["start_time"] = start
-        out["duration_minutes"] = parse_int(form, "duration_minutes", 1, 24 * 60, "Length")
-        out["submit_grace_minutes"] = parse_int(form, "submit_grace_minutes", 0, 7 * 24 * 60, "Submit grace")
+        out["start_time"] = parse_time(form, "start_time", "Start")
+        if "duration_minutes" in form:  # plain minute fields
+            out["duration_minutes"] = parse_int(form, "duration_minutes", 1, 24 * 60, "Open for")
+            out["submit_grace_minutes"] = parse_int(form, "submit_grace_minutes", 0, 7 * 24 * 60, "Submit grace")
+        else:
+            out["duration_minutes"] = parse_hm(form, "duration", "Open for", 24)
+            if not 1 <= out["duration_minutes"] <= 24 * 60:
+                raise ValueError("Open for must be between 1 minute and 24 hours.")
+            out["submit_grace_minutes"] = parse_hm(form, "submit_grace", "Submit grace", 7 * 24)
+            if out["submit_grace_minutes"] > 7 * 24 * 60:
+                raise ValueError("Submit grace can be at most 7 days.")
+        tz = parse_tz(form)
+        out["timezone"] = None if tz == "UTC" else tz
         days = "".join(sorted({d for d in form.get("weekdays", []) if d in "0123456" and len(d) == 1}))
         if not days:
             raise ValueError("Pick at least one weekday.")
@@ -146,6 +230,7 @@ def mount_admin(app: FastAPI, db: Database, settings: Settings, clock: Callable[
         out["characters"] = parse_characters(form)
         out["game_version"] = parse_version(form)
         out["enabled"] = 1 if first(form, "enabled") else 0
+        out["early_view"] = 1 if first(form, "early_view") == "1" else 0
         return out
 
     # ---------- routes ----------
@@ -204,10 +289,10 @@ def mount_admin(app: FastAPI, db: Database, settings: Settings, clock: Callable[
             if db.one("SELECT 1 FROM schedules WHERE slug = ?", (s["slug"],)):
                 return redirect(err=f"A schedule named '{s['slug']}' already exists.")
             db.execute(
-                "INSERT INTO schedules (slug, start_time, duration_minutes, submit_grace_minutes, weekdays, characters,"
-                " game_version, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (s["slug"], s["start_time"], s["duration_minutes"], s["submit_grace_minutes"], s["weekdays"],
-                 s["characters"], s["game_version"], s["enabled"], clock()),
+                "INSERT INTO schedules (slug, start_time, timezone, duration_minutes, submit_grace_minutes, weekdays,"
+                " characters, game_version, enabled, early_view, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (s["slug"], s["start_time"], s["timezone"], s["duration_minutes"], s["submit_grace_minutes"],
+                 s["weekdays"], s["characters"], s["game_version"], s["enabled"], s["early_view"], clock()),
             )
             win.ensure_recurring_windows(db, settings, clock())
         return redirect(msg=f"Schedule '{s['slug']}' created.")
@@ -226,10 +311,10 @@ def mount_admin(app: FastAPI, db: Database, settings: Settings, clock: Callable[
             if row is None:
                 return redirect(err="That schedule no longer exists.")
             db.execute(
-                "UPDATE schedules SET start_time = ?, duration_minutes = ?, submit_grace_minutes = ?, weekdays = ?,"
-                " characters = ?, game_version = ?, enabled = ? WHERE id = ?",
-                (s["start_time"], s["duration_minutes"], s["submit_grace_minutes"], s["weekdays"], s["characters"],
-                 s["game_version"], s["enabled"], sid),
+                "UPDATE schedules SET start_time = ?, timezone = ?, duration_minutes = ?, submit_grace_minutes = ?,"
+                " weekdays = ?, characters = ?, game_version = ?, enabled = ?, early_view = ? WHERE id = ?",
+                (s["start_time"], s["timezone"], s["duration_minutes"], s["submit_grace_minutes"], s["weekdays"],
+                 s["characters"], s["game_version"], s["enabled"], s["early_view"], sid),
             )
             dropped = win.drop_unstarted_windows(db, sid, clock())
             win.ensure_recurring_windows(db, settings, clock())
@@ -249,15 +334,16 @@ def mount_admin(app: FastAPI, db: Database, settings: Settings, clock: Callable[
             db.execute("DELETE FROM schedules WHERE id = ?", (sid,))
         return redirect(msg=f"Schedule '{row['slug']}' deleted ({dropped} upcoming window(s) removed; past and open ones kept).")
 
-    @app.post("/admin/early-viewing")
-    async def set_early_viewing(request: Request):
+    @app.post("/admin/windows/{wid}/early-viewing")
+    async def set_early_viewing(request: Request, wid: str):
         form, bad = await authed_form(request)
         if bad:
             return bad
         on = first(form, "on") == "1"
-        db.set_meta("early_viewing", "1" if on else "0")
-        return redirect(msg="Finished runs are now viewable before their window closes." if on
-                        else "Runs are now hidden until their window's submit deadline.")
+        if db.execute("UPDATE windows SET early_view = ? WHERE id = ?", (1 if on else 0, wid)).rowcount == 0:
+            return redirect(err="That window no longer exists.")
+        return redirect(msg=f"{wid}: finished runs are now viewable before results are final." if on
+                        else f"{wid}: runs are now hidden until the submit deadline.")
 
     @app.post("/admin/windows")
     async def create_fixed_window(request: Request):
@@ -265,8 +351,13 @@ def mount_admin(app: FastAPI, db: Database, settings: Settings, clock: Callable[
         if bad:
             return bad
         try:
-            starts_at = parse_int(form, "starts_at", 0, 2**40, "Start")
-            ends_at = parse_int(form, "ends_at", 0, 2**40, "End")
+            if "start_date" in form:  # the admin page's date + time boxes + time zone
+                tz = parse_tz(form)
+                starts_at = parse_local_moment(form, "start", "Start", tz)
+                ends_at = parse_local_moment(form, "end", "End", tz)
+            else:  # raw timestamps
+                starts_at = parse_int(form, "starts_at", 0, 2**40, "Start")
+                ends_at = parse_int(form, "ends_at", 0, 2**40, "End")
             if ends_at <= starts_at:
                 raise ValueError("The end must be after the start.")
             if ends_at <= clock():
@@ -282,6 +373,7 @@ def mount_admin(app: FastAPI, db: Database, settings: Settings, clock: Callable[
             if seed and not win.SEED_PATTERN.match(seed):
                 raise ValueError("Seed must be 4–32 characters from 0-9 and A-Z, without O or I.")
             version = parse_version(form)
+            early_view = first(form, "early_view") == "1"
         except ValueError as ex:
             return redirect(err=str(ex))
         wid = wid or f"fixed-{uuid.uuid4().hex[:8]}"
@@ -303,6 +395,7 @@ def mount_admin(app: FastAPI, db: Database, settings: Settings, clock: Callable[
                 seed=seed or None,
                 character=character or None,
                 submit_grace_minutes=grace,
+                early_view=early_view,
             )
         return redirect(msg=f"Window '{wid}' created.")
 
@@ -419,26 +512,58 @@ def mount_admin(app: FastAPI, db: Database, settings: Settings, clock: Callable[
     def schedule_fields(s: dict | None) -> str:
         s = s or {}
         pool = set(s["characters"].split(",")) if s.get("characters") else set(settings.characters)
+        start = s.get("start_time", "18:00")
         return f"""
   <div class=grid>
-    <label>Start time (UTC)<input type=time name=start_time data-utc-time required value="{e(s.get('start_time', '18:00'))}">
-      <small class=local-hint></small></label>
-    <label>Open for (minutes)<input type=number name=duration_minutes min=1 max=1440 required value="{s.get('duration_minutes', 240)}">
-      <small>how long players can <b>start</b> a run</small></label>
-    <label>Submit grace (minutes)<input type=number name=submit_grace_minutes min=0 max=10080 required value="{s.get('submit_grace_minutes', settings.submit_grace_minutes)}">
-      <small>extra time to finish after it closes</small></label>
+    <div class=field><span>Starts</span>{clock_input("start_time", int(start[:2]) * 60 + int(start[3:]))}</div>
+    <div class=field><span>Open for</span>{duration_input("duration", s.get("duration_minutes", 240), 24)}
+      <small>how long players can <b>start</b> a run</small></div>
+    <div class=field><span>Submit grace</span>{duration_input("submit_grace", s.get("submit_grace_minutes", settings.submit_grace_minutes), 168)}
+      <small>extra time to finish after it closes</small></div>
+    <label>Time zone{tz_picker(s.get("timezone") or "UTC" if s else None)}</label>
     <label>Game version<input name=game_version placeholder="any" value="{e(s.get('game_version') or '')}">
       <small>e.g. v0.113.1, blank = any</small></label>
+    <label>Runs viewable{visibility_select(bool(s.get('early_view')))}
+      <small>for the windows this schedule creates</small></label>
   </div>
-  <fieldset><legend>Days (UTC)</legend>{weekday_checkboxes(s.get('weekdays', '0123456'))}</fieldset>
+  <fieldset><legend>Days</legend>{weekday_checkboxes(s.get('weekdays', '0123456'))}</fieldset>
   <fieldset><legend>Character pool (one is picked per window)</legend>{character_checkboxes(pool)}</fieldset>
   <label class=chk><input type=checkbox name=enabled value=1{' checked' if s.get('enabled', 1) else ''}>Enabled</label>"""
+
+    def tz_picker(selected: str | None) -> str:
+        """Time zone dropdown; selected=None picks the browser's zone (matched by offset in the page script)."""
+        opts = [(z, off, label) for z, off, label in ZONE_OPTIONS]
+        if selected and selected not in TIME_ZONES:  # saved with a zone that isn't in the short list
+            opts.insert(0, (selected, _standard_offset(selected), _zone_label(selected) + f" ({selected})"))
+        html_opts = "".join(
+            f"<option value='{e(z)}' data-std={off}{' selected' if z == selected else ''}>{e(label)}</option>"
+            for z, off, label in opts
+        )
+        return f"<select name=timezone{' data-browser-tz' if selected is None else ''}>{html_opts}</select>"
+
+    def visibility_select(early: bool) -> str:
+        return (f"<select name=early_view><option value=0{'' if early else ' selected'}>After deadline</option>"
+                f"<option value=1{' selected' if early else ''}>Early (as soon as each run finishes)</option></select>")
+
+    def clock_input(name: str, minutes: int) -> str:
+        """A time of day as hour and minute number boxes (they stop at 23 / 59 instead of wrapping)."""
+        return (f"<span class=hm><input type=number name={name}_h min=0 max=23 required value={minutes // 60:02d} aria-label=Hour>"
+                f"<b>:</b><input type=number name={name}_m min=0 max=59 required value={minutes % 60:02d} aria-label=Minute></span>")
+
+    def duration_input(name: str, minutes: int, max_hours: int) -> str:
+        return (f"<span class=hm><input type=number name={name}_h min=0 max={max_hours} required value={minutes // 60} aria-label=Hours>"
+                f"<i>h</i><input type=number name={name}_m min=0 max=59 required value={minutes % 60} aria-label=Minutes><i>m</i></span>")
+
+    def next_start(s: dict) -> int:
+        """The schedule's next start at or after now (ignoring weekdays and enabled), for display."""
+        now = clock()
+        today = datetime.fromtimestamp(now, tz=win.schedule_zone(s)).date()
+        return next(t for t in (win.schedule_start(s, today + timedelta(days=d)) for d in range(8)) if t >= now)
 
     def dashboard(csrf: str, msg: str, err: str) -> str:
         now = clock()
         win.ensure_recurring_windows(db, settings, now)
         hidden = f"<input type=hidden name=csrf value='{csrf}'>"
-        early = db.get_meta("early_viewing") == "1"
 
         schedules = [dict(r) for r in db.all("SELECT * FROM schedules ORDER BY start_time, slug")]
         sched_rows = ""
@@ -448,21 +573,22 @@ def mount_admin(app: FastAPI, db: Database, settings: Settings, clock: Callable[
             sched_rows += f"""
 <tr class="{'' if s['enabled'] else 'muted'}">
   <td><b>{e(s['slug'])}</b>{'' if s['enabled'] else ' <span class=tag>disabled</span>'}</td>
-  <td><span data-utc-label="{e(s['start_time'])}">{e(s['start_time'])} UTC</span></td>
-  <td>{s['duration_minutes'] // 60}h {s['duration_minutes'] % 60:02d}m</td>
+  <td>{e(s['start_time'])}<br><small class=muted>next: <time data-ts={next_start(s)}></time></small></td>
+  <td>{_duration(s['duration_minutes'])}</td><td>{_duration(s['submit_grace_minutes'])}</td>
   <td>{days}</td><td>{e(pool)}</td><td>{e(s['game_version'] or 'any')}</td>
-  <td class=actions>
-    <details><summary>Edit</summary>
-      <form method=post action="/admin/schedules/{s['id']}/update" class=card>{hidden}{schedule_fields(s)}
-        <button>Save</button>
-        <small>Saving regenerates this schedule's upcoming windows that have no runs (new seed and character).</small>
-      </form>
-    </details>
+  <td><div class=actions>
+    <button type=button class=secondary data-edit="sched-{s['id']}" aria-expanded=false>Edit</button>
     <form method=post action="/admin/schedules/{s['id']}/delete" onsubmit="return confirm('Delete schedule {e(s['slug'])}? Upcoming windows without runs are removed.')">{hidden}<button class=danger>Delete</button></form>
-  </td>
-</tr>"""
+  </div></td>
+</tr>
+<tr id="sched-{s['id']}" class=edit-row hidden><td colspan=8>
+  <form method=post action="/admin/schedules/{s['id']}/update" class=card>{hidden}{schedule_fields(s)}
+    <button>Save</button>
+    <small>Saving regenerates this schedule's upcoming windows that have no runs (new seed and character).</small>
+  </form>
+</td></tr>"""
         if not sched_rows:
-            sched_rows = "<tr><td colspan=7 class=empty>No recurring schedules. Add one below.</td></tr>"
+            sched_rows = "<tr><td colspan=8 class=empty>No recurring schedules. Add one below.</td></tr>"
 
         rows = db.all(
             "SELECT w.*, s.slug AS schedule_slug,"
@@ -484,6 +610,15 @@ def mount_admin(app: FastAPI, db: Database, settings: Settings, clock: Callable[
                 f"{hidden}<button class=danger>Delete</button></form>"
                 if w["runs"] == 0 else ""
             )
+            if state == "closed":
+                visibility = "<span class=muted>public</span>"
+            else:
+                visibility = (
+                    f"<form method=post action='/admin/windows/{e(w['id'])}/early-viewing'>{hidden}"
+                    f"<input type=hidden name=on value={0 if w['early_view'] else 1}>"
+                    f"<button class=\"toggle{' on' if w['early_view'] else ''}\" title='{'Viewable now; click to hide until results are final' if w['early_view'] else 'Hidden until results are final; click to show finished runs now'}'>"
+                    f"{'Early' if w['early_view'] else 'After deadline'}</button></form>"
+                )
             win_rows += f"""
 <tr>
   <td><a href="/admin/windows/{e(w['id'])}">{e(w['id'])}</a></td><td><span class="tag {state}">{state_label}</span></td><td>{source}</td>
@@ -491,10 +626,11 @@ def mount_admin(app: FastAPI, db: Database, settings: Settings, clock: Callable[
   <td>{e(_pretty_character(w['character']))}</td><td>{e(w['game_version'] or 'any')}</td>
   <td class=n>{w['finished']}/{w['runs']}</td>
   <td><details><summary>show</summary><code>{e(w['seed'])}</code></details></td>
-  <td class=actions>{delete}</td>
+  <td>{visibility}</td>
+  <td><div class=actions>{delete}</div></td>
 </tr>"""
         if not win_rows:
-            win_rows = "<tr><td colspan=10 class=empty>No windows.</td></tr>"
+            win_rows = "<tr><td colspan=11 class=empty>No windows.</td></tr>"
 
         char_options = "<option value=''>Random</option>" + "".join(
             f"<option value='{e(c)}'>{e(_pretty_character(c))}</option>" for c in all_characters
@@ -504,20 +640,10 @@ def mount_admin(app: FastAPI, db: Database, settings: Settings, clock: Callable[
   <nav><a href="/">Leaderboard</a>
   <form method=post action=/admin/logout>{hidden}<button class=link>Log out</button></form></nav></header>
 {f'<p class=ok>{e(msg)}</p>' if msg else ''}{f'<p class=err>{e(err)}</p>' if err else ''}
-<p class=muted>Your timezone: <span class=tz></span>. Recurring schedules are defined in UTC; everything else is shown in your local time.</p>
-
-<h2>Run visibility</h2>
-<form method=post action=/admin/early-viewing class=card>{hidden}
-  <input type=hidden name=on value="{'0' if early else '1'}">
-  <p><b>Early viewing is {'ON' if early else 'off'}.</b> {
-    'Anyone can view finished runs on the leaderboard while their window is still open (spoilers for players who '
-    'haven&#39;t started). The seed and .run downloads stay hidden until the submit deadline.' if early else
-    'Runs become viewable once their window&#39;s submit deadline passes.'}</p>
-  <button>{'Turn off' if early else 'Turn on'}</button>
-</form>
+<p class=muted>Your time zone: <span class=tz></span>. All times are in your local time.</p>
 
 <h2>Recurring schedules</h2>
-<table><thead><tr><th>Name</th><th>Starts</th><th>Open for</th><th>Days</th><th>Characters</th><th>Version</th><th></th></tr></thead>
+<table><thead><tr><th>Name</th><th>Starts</th><th>Open for</th><th>Submit grace</th><th>Days</th><th>Characters</th><th>Version</th><th></th></tr></thead>
 <tbody>{sched_rows}</tbody></table>
 <details class=add><summary>Add recurring schedule</summary>
   <form method=post action=/admin/schedules class=card>{hidden}
@@ -529,24 +655,27 @@ def mount_admin(app: FastAPI, db: Database, settings: Settings, clock: Callable[
 </details>
 
 <h2>Add fixed window</h2>
-<form method=post action=/admin/windows class=card data-local-times>{hidden}
+<form method=post action=/admin/windows class=card>{hidden}
   <div class=grid>
-    <label>Starts (your time)<input type=datetime-local name=start_local required></label>
-    <label>Ends (your time)<input type=datetime-local name=end_local required></label>
+    <div class="field wide"><span>Starts</span><span class=dt><input type=date name=start_date required aria-label="Start date">{clock_input("start_time", 18 * 60)}</span></div>
+    <div class="field wide"><span>Ends</span><span class=dt><input type=date name=end_date required aria-label="End date">{clock_input("end_time", 22 * 60)}</span></div>
+    <label>Time zone{tz_picker(None)}</label>
     <label>Character<select name=character>{char_options}</select></label>
     <label>Submit grace (minutes)<input type=number name=submit_grace_minutes min=0 max=10080 value="{settings.submit_grace_minutes}" required></label>
     <label>Game version<input name=game_version placeholder="any" value="{e(settings.game_version)}"></label>
     <label>Window id<input name=id placeholder="auto" pattern="[A-Za-z0-9_-]{{1,64}}"></label>
     <label>Seed<input name=seed placeholder="random" pattern="[0-9A-HJ-NP-Za-hj-np-z]{{4,32}}"></label>
+    <label>Runs viewable{visibility_select(False)}</label>
   </div>
-  <input type=hidden name=starts_at><input type=hidden name=ends_at>
   <button>Create window</button>
 </form>
 
 <h2>Windows</h2>
-<p class=muted>Open, upcoming, and the last 7 days. Recurring windows are created up to a day ahead. Windows with runs can't be deleted.</p>
+<p class=muted>Open, upcoming, and the last 7 days. Recurring windows are created up to a day ahead. Windows with runs can't be deleted.
+<br><b>Runs viewable</b>: "After deadline" hides runs until results are final; "Early" shows finished runs on the leaderboard
+right away (spoilers for players who haven't started). The seed and .run downloads always wait for the deadline.</p>
 <table><thead><tr><th>Id</th><th>State</th><th>Source</th><th>Starts</th><th>Ends</th><th>Character</th><th>Version</th>
-<th class=n>Done/runs</th><th>Seed</th><th></th></tr></thead><tbody>{win_rows}</tbody></table>
+<th class=n>Done/runs</th><th>Seed</th><th>Runs viewable</th><th></th></tr></thead><tbody>{win_rows}</tbody></table>
 """
         return page("Ranked admin", body)
 
@@ -575,7 +704,15 @@ input[type=checkbox]{padding:0} fieldset{border:1px solid var(--line);border-rad
 button{font:inherit;cursor:pointer;background:var(--accent);color:#fff;border:0;border-radius:6px;padding:.4rem .9rem;align-self:flex-start}
 button.danger{background:transparent;color:var(--err);border:1px solid var(--err);padding:.2rem .6rem}
 button.link{background:none;color:var(--accent);padding:0;text-decoration:underline}
-.actions{display:flex;gap:.5rem;align-items:flex-start} .actions details[open]{flex-basis:100%}
+.actions{display:flex;gap:.5rem;align-items:flex-start;justify-content:flex-end}
+button.toggle{background:transparent;color:var(--muted);border:1px solid var(--line);padding:.1rem .55rem;font-size:.8rem;white-space:nowrap}
+button.toggle.on{color:var(--ok);border-color:var(--ok)}
+button.secondary{background:transparent;color:var(--accent);border:1px solid var(--accent);padding:.2rem .6rem}
+tr.edit-row>td{padding:0 0 .8rem;border-bottom:1px solid var(--line)} tr.edit-row .card{margin:0}
+.field{display:flex;flex-direction:column;gap:.2rem;font-size:.85rem;color:var(--muted)} .field small{font-size:.75rem}
+.hm{display:flex;align-items:center;gap:.3rem;color:var(--fg)} .hm input{width:4.2em;text-align:right} .hm i{font-style:normal;color:var(--muted)}
+.field.wide{grid-column:span 2} @media(max-width:560px){.field.wide{grid-column:auto}}
+.dt{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center} .dt input[type=date]{flex:1;min-width:9em}
 details summary{cursor:pointer;color:var(--accent)} details.add{margin-top:.6rem}
 .tag{font-size:.75rem;border:1px solid var(--line);border-radius:999px;padding:0 .45rem}
 .tag.open{color:var(--ok);border-color:var(--ok)} .tag.upcoming{color:var(--accent);border-color:var(--accent)}
@@ -589,20 +726,21 @@ document.querySelectorAll('time[data-ts]').forEach(el => {
   const d = new Date(el.dataset.ts * 1000); el.textContent = d.toLocaleString([], fmt); el.title = d.toISOString();
 });
 document.querySelectorAll('.tz').forEach(el => el.textContent = Intl.DateTimeFormat().resolvedOptions().timeZone);
-function utcToLocal(hm) {
-  const [h, m] = hm.split(':'); const d = new Date(); d.setUTCHours(+h, +m, 0, 0);
-  return d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
-}
-document.querySelectorAll('[data-utc-label]').forEach(el => el.textContent = `${el.dataset.utcLabel} UTC (${utcToLocal(el.dataset.utcLabel)} local)`);
-document.querySelectorAll('input[data-utc-time]').forEach(inp => {
-  const hint = inp.parentElement.querySelector('.local-hint');
-  const upd = () => { if (inp.value) hint.textContent = `= ${utcToLocal(inp.value)} your time`; };
-  inp.addEventListener('input', upd); upd();
-});
-document.querySelectorAll('form[data-local-times]').forEach(form => form.addEventListener('submit', () => {
-  for (const [src, dst] of [['start_local', 'starts_at'], ['end_local', 'ends_at']]) {
-    const v = form.elements[src].value;
-    form.elements[dst].value = v ? Math.floor(new Date(v).getTime() / 1000) : '';
-  }
+const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+// Edit opens the schedule's form in a full-width row under it.
+document.querySelectorAll('button[data-edit]').forEach(btn => btn.addEventListener('click', () => {
+  const row = document.getElementById(btn.dataset.edit);
+  row.hidden = !row.hidden;
+  btn.setAttribute('aria-expanded', String(!row.hidden));
+  btn.textContent = row.hidden ? 'Edit' : 'Close';
 }));
+// New schedules and windows default to the browser's time zone, or the listed zone on the same offset.
+const year = new Date().getFullYear();
+const browserStd = -Math.max(new Date(year, 0, 1).getTimezoneOffset(), new Date(year, 6, 1).getTimezoneOffset());
+document.querySelectorAll('select[data-browser-tz]').forEach(sel => {
+  const opts = [...sel.options];
+  const match = opts.find(o => o.value === browserTz) || opts.find(o => +o.dataset.std === browserStd);
+  if (match) sel.value = match.value;
+  else { sel.add(new Option(browserTz, browserTz), 0); sel.value = browserTz; }
+});
 """

@@ -11,6 +11,9 @@ fit, one is shown), "none" (no route fits, e.g. a relic replaced the map mid-run
 
 Rows: the start point (ancient) is row 0, rooms are rows 1..N, the boss is row N+1 (and a second boss N+2).
 A path visits one point per row, so history entry k of an act is the point on row k.
+
+Flights: Winged Boots let a player move to any point on the next row, not just a child of the current one.
+Such steps are listed per act as "flights" (pairs of point ids) and drawn as dashed lines.
 """
 
 from __future__ import annotations
@@ -110,8 +113,26 @@ class ActMap:
             return False
         return all(b in self.points.get(a, {}).get("children", []) for a, b in zip(path, path[1:]))
 
-    def match_paths(self, types: list[str], limit: int = 2) -> list[list[Coord]]:
-        """Routes from the start whose point types equal `types` row by row (at most `limit`)."""
+    def flights(self, path: list[Coord]) -> list[tuple[Coord, Coord]]:
+        """Steps of the path that don't follow a map line (Winged Boots)."""
+        return [(a, b) for a, b in zip(path, path[1:]) if b not in self.points.get(a, {}).get("children", [])]
+
+    def row_after(self, c: Coord) -> list[Coord]:
+        """Every point one row further on: where a flight from c can land."""
+        if c == self.boss:
+            return [self.second_boss] if self.second_boss else []
+        nxt = [p for p in self.points if p[1] == c[1] + 1 and p not in (self.start, self.second_boss)]
+        return nxt or ([self.boss] if c != self.boss else [])
+
+    def is_walk(self, path: list[Coord]) -> bool:
+        """Starts at the start and moves one row at a time to real points: a chain, allowing flights."""
+        if not path or path[0] != self.start or any(c not in self.points for c in path):
+            return False
+        return all(b in self.points[a]["children"] or b in self.row_after(a) for a, b in zip(path, path[1:]))
+
+    def match_paths(self, types: list[str], limit: int = 2, max_flights: int = 0) -> list[list[Coord]]:
+        """Routes from the start whose point types equal `types` row by row (at most `limit`), using at most
+        `max_flights` steps off the map lines. Routes with fewer flights are found first."""
         found: list[list[Coord]] = []
         if not types:
             return found
@@ -121,20 +142,28 @@ class ActMap:
 
         want = [norm(t) for t in types]
 
-        def walk(c: Coord, path: list[Coord]) -> None:
+        def walk(c: Coord, path: list[Coord], flights_left: int) -> None:
             if len(found) >= limit:
                 return
             if len(path) == len(want):
-                found.append(list(path))
+                if path not in found:
+                    found.append(list(path))
                 return
-            for child in self.points[c]["children"]:
-                if child in self.points and norm(self.points[child]["type"]) == want[len(path)]:
-                    path.append(child)
-                    walk(child, path)
+            children = [k for k in self.points[c]["children"] if k in self.points]
+            steps = [(k, flights_left) for k in children]
+            if flights_left:
+                steps += [(k, flights_left - 1) for k in self.row_after(c) if k not in children]
+            for nxt, left in steps:
+                if norm(self.points[nxt]["type"]) == want[len(path)]:
+                    path.append(nxt)
+                    walk(nxt, path, left)
                     path.pop()
 
         if norm(self.points[self.start]["type"]) == want[0] or want[0] == "ancient":
-            walk(self.start, [self.start])
+            for allowed in range(max_flights + 1):  # fewest flights first
+                walk(self.start, [self.start], allowed)
+                if found:
+                    break
         return found
 
 
@@ -309,6 +338,13 @@ def build_viewer(run: dict, map_log: dict | None, window_maps: dict | None, meta
                 d["deck_approximate"] = True
         return d
 
+    # Winged Boots: at most 3 flights; only allowed when rebuilding a path for a run that had them.
+    boots = any(r.get("id") == "RELIC.WINGED_BOOTS" for r in player.get("relics") or [] if isinstance(r, dict)) or any(
+        any(c.get("choice") == "RELIC.WINGED_BOOTS" and c.get("was_picked") for c in (ps.get("relic_choices") or []))
+        or "RELIC.WINGED_BOOTS" in (ps.get("bought_relics") or [])
+        for e in flat for ps in e.get("player_stats") or [])
+    max_flights = 3 if boots else 0
+
     acts_out = []
     floor_base = 0
     current = int(run.get("current_act_index") or 0)
@@ -348,11 +384,11 @@ def build_viewer(run: dict, map_log: dict | None, window_maps: dict | None, meta
         quality = "none"
         if visited:
             path = [_coord(c) for c in visited]
-            quality = "exact" if m.is_chain(path) else "none"
+            quality = "exact" if m.is_walk(path) else "none"
             if quality == "none":
                 path = []
         if not path and entries:
-            matches = m.match_paths([e.get("map_point_type", "") for e in entries])
+            matches = m.match_paths([e.get("map_point_type", "") for e in entries], max_flights=max_flights)
             if matches:
                 path = matches[0]
                 quality = "reconstructed" if len(matches) == 1 else "approximate"
@@ -379,7 +415,7 @@ def build_viewer(run: dict, map_log: dict | None, window_maps: dict | None, meta
                     node["detail"] = detail(floor_base + k, entries[k])
             nodes.append(node)
         out.update(quality=quality, width=m.width, rows=max(c[1] for c in m.points), nodes=nodes,
-                   path=[_cid(c) for c in path])
+                   path=[_cid(c) for c in path], flights=[[_cid(a), _cid(b)] for a, b in m.flights(path)])
         acts_out.append(out)
         floor_base += len(entries)
 

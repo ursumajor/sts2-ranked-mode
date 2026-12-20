@@ -1,5 +1,5 @@
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -147,7 +147,7 @@ def test_create_schedule_respects_weekdays(client, clock):
 def test_schedule_validation(client):
     login(client)
     token = csrf(client)
-    for bad in (dict(slug="Bad Name"), dict(start_time="25:00"), dict(weekdays=[]), dict(characters=[]),
+    for bad in (dict(slug="Bad Name"), dict(start_time="25:00"), dict(timezone="Mars/Olympus"), dict(timezone="../x"), dict(weekdays=[]), dict(characters=[]),
                 dict(duration_minutes="0")):
         r = client.post("/admin/schedules", data=schedule_form(token, **bad))
         assert "err=" in r.headers["location"], bad
@@ -247,3 +247,72 @@ def test_env_file_loader(tmp_path, monkeypatch):
     assert os.environ["RANKED_TEST_C"] == "from-env"  # real env wins
     for k in ("RANKED_TEST_A", "RANKED_TEST_B"):
         monkeypatch.delenv(k)
+
+
+def test_schedule_in_local_time_zone_follows_dst(client, clock):
+    login(client)
+    db(client).execute("UPDATE schedules SET enabled = 0")
+    db(client).execute("DELETE FROM windows")
+    r = client.post("/admin/schedules", data=schedule_form(csrf(client), start_time="14:45", timezone="America/Los_Angeles",
+                                                           weekdays=list("0123456")))
+    assert "created" in r.headers["location"]
+    w = db(client).one("SELECT * FROM windows WHERE id = 'weekend-2026-11-25'")
+    assert w["starts_at"] == int(datetime(2026, 11, 25, 22, 45, tzinfo=timezone.utc).timestamp())  # 14:45 PST
+    page = client.get("/admin").text
+    assert "<td>14:45<br>" in page and "<td>2h 00m</td><td>1h 00m</td>" in page
+    # In summer (PDT, UTC-7) the same schedule starts an hour earlier in UTC.
+    from ranked_server import windows as win
+    s = dict(db(client).one("SELECT * FROM schedules WHERE slug = 'weekend'"))
+    assert win.schedule_start(s, date(2026, 7, 1)) == int(datetime(2026, 7, 1, 21, 45, tzinfo=timezone.utc).timestamp())
+
+
+def test_new_schedule_form_defaults_to_browser_time_zone(client):
+    login(client)
+    assert "name=timezone data-browser-tz" in client.get("/admin").text
+
+
+def test_number_box_times_and_short_time_zone_list(client, clock):
+    login(client)
+    page = client.get("/admin").text
+    assert "type=time" not in page and "datetime-local" not in page
+    assert "name=start_time_m min=0 max=59" in page and "name=duration_h" in page
+    assert "<option value='America/Los_Angeles' data-std=-480" in page and "America/Tijuana" not in page
+    db(client).execute("UPDATE schedules SET enabled = 0")
+    db(client).execute("DELETE FROM windows")
+    form = schedule_form(csrf(client), weekdays=list("0123456"), timezone="Asia/Tokyo",
+                         start_time_h="9", start_time_m="5", duration_h="1", duration_m="45",
+                         submit_grace_h="0", submit_grace_m="30")
+    for k in ("start_time", "duration_minutes", "submit_grace_minutes"):
+        del form[k]
+    assert "created" in client.post("/admin/schedules", data=form).headers["location"]
+    s = db(client).one("SELECT * FROM schedules WHERE slug = 'weekend'")
+    assert (s["start_time"], s["timezone"], s["duration_minutes"], s["submit_grace_minutes"]) == ("09:05", "Asia/Tokyo", 105, 30)
+    bad = dict(form, slug="bad", start_time_m="60")
+    assert "err=" in client.post("/admin/schedules", data=bad).headers["location"]
+    # A fixed window entered in New York time (UTC-5 in December).
+    r = client.post("/admin/windows", data={
+        "csrf": csrf(client), "start_date": "2026-12-01", "start_time_h": "20", "start_time_m": "0",
+        "end_date": "2026-12-02", "end_time_h": "1", "end_time_m": "30", "timezone": "America/New_York",
+        "submit_grace_minutes": "60", "id": "nyc", "character": "", "game_version": "", "seed": ""})
+    assert "created" in r.headers["location"], r.headers["location"]
+    w = db(client).one("SELECT * FROM windows WHERE id = 'nyc'")
+    assert w["starts_at"] == int(datetime(2026, 12, 2, 1, 0, tzinfo=timezone.utc).timestamp())
+    assert w["ends_at"] - w["starts_at"] == 5.5 * 3600
+
+
+def test_visibility_chosen_when_creating_windows_and_schedules(client, clock):
+    login(client)
+    db(client).execute("UPDATE schedules SET enabled = 0")
+    db(client).execute("DELETE FROM windows")
+    page = client.get("/admin").text
+    assert page.count("<select name=early_view>") == 3  # daily edit form, add-schedule form, fixed-window form
+    client.post("/admin/schedules", data=schedule_form(csrf(client), weekdays=["2", "3"], early_view="1"))
+    assert {r["early_view"] for r in db(client).all("SELECT early_view FROM windows WHERE id LIKE 'weekend-%'")} == {1}
+    start = clock.t + 7 * 24 * 3600
+    for wid, early in (("fx-early", "1"), ("fx-late", "0")):
+        r = client.post("/admin/windows", data={"csrf": csrf(client), "starts_at": start, "ends_at": start + 3600,
+                                                "submit_grace_minutes": "0", "id": wid, "early_view": early})
+        assert "created" in r.headers["location"], r.headers["location"]
+        start += 7200
+    got = {r["id"]: r["early_view"] for r in db(client).all("SELECT id, early_view FROM windows WHERE id LIKE 'fx-%'")}
+    assert got == {"fx-early": 1, "fx-late": 0}

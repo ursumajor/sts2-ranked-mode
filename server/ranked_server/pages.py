@@ -66,13 +66,15 @@ def _result(r: dict) -> str:
     return "Victory" if r["victory"] else ("Abandoned" if r["abandoned"] else "Defeat")
 
 
-def render_home(windows: list[dict], now: int, *, mod_url: str = "") -> str:
+def render_home(windows: list[dict], now: int, *, mod_url: str = "", completed_limit: int = 10) -> str:
     """windows: dicts with window columns plus in_progress, finished, leader_name, leader_victory, leader_floors."""
     groups = {"open": [], "grace": [], "upcoming": [], "completed": []}
     for w in windows:
         groups[window_state(w, now)].append(w)
     groups["upcoming"].sort(key=lambda w: w["starts_at"])
     groups["completed"].sort(key=lambda w: -w["starts_at"])
+    more_completed = len(groups["completed"]) > completed_limit
+    groups["completed"] = groups["completed"][:completed_limit]
 
     def row(w: dict) -> str:
         state = window_state(w, now)
@@ -100,18 +102,19 @@ def render_home(windows: list[dict], now: int, *, mod_url: str = "") -> str:
             f"<td class=n>{players}</td><td>{leader}</td></tr>"
         )
 
-    def section(title: str, items: list[dict], empty: str) -> str:
+    def section(title: str, items: list[dict], empty: str, tbody_id: str = "") -> str:
         body = "".join(row(w) for w in items) or f"<tr><td colspan=6 class=empty>{empty}</td></tr>"
         return (
             f"<h2>{title}</h2><table class=runs><thead><tr><th>Status</th><th>Run</th><th>Character</th><th>When</th>"
-            f"<th class=n>Players</th><th>Leader</th></tr></thead><tbody>{body}</tbody></table>"
+            f"<th class=n>Players</th><th>Leader</th></tr></thead><tbody{f" id={tbody_id}" if tbody_id else ""}>{body}</tbody></table>"
         )
 
     body = f"""
 <header><h1>STS2 Ranked</h1>{f"<a class=download href='{e(mod_url)}'>Download the mod</a>" if mod_url else ""}</header>
 {section("Open now", groups["open"] + groups["grace"], "No run is open right now.")}
 {section("Upcoming", groups["upcoming"], "Nothing scheduled yet.")}
-{section("Completed", groups["completed"], "No completed runs yet.")}
+{section("Completed", groups["completed"], "No completed runs yet.", "completed")}
+{f"<p class=more id=more-completed><a href='/?completed={completed_limit + 20}'>Show more</a></p>" if more_completed else ""}
 """
     return _page("STS2 Ranked", body)
 
@@ -171,7 +174,7 @@ CSS = """
 *{box-sizing:border-box}
 body{font:15px/1.5 'Segoe UI',system-ui,sans-serif;color:var(--fg);background:var(--bg);max-width:960px;margin:2rem auto;padding:0 1rem}
 header{border-bottom:1px solid #c9a84c44;padding-bottom:.6rem;margin-bottom:.5rem;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem}
-a.download{border:1px solid var(--gold);border-radius:6px;padding:.3rem .8rem;font-size:.9rem} a.download:hover{background:#c9a84c22;text-decoration:none}
+.more{text-align:center;margin:.4rem 0} a.download{border:1px solid var(--gold);border-radius:6px;padding:.3rem .8rem;font-size:.9rem} a.download:hover{background:#c9a84c22;text-decoration:none}
 h1{margin:.2rem 0;font-size:1.6rem;color:var(--gold);font-weight:normal;text-shadow:0 0 20px #c9a84c55}
 h2{font-size:.85rem;margin:2rem 0 .5rem;color:var(--gold);text-transform:uppercase;letter-spacing:1px;font-weight:600}
 table{width:100%;border-collapse:separate;border-spacing:0;margin:.5rem 0;background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden}
@@ -195,8 +198,30 @@ table.runs th:nth-child(5){width:130px} table.runs th:nth-child(6){width:19%}
 
 JS = """
 const fmt = {weekday:'short', month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'};
-document.querySelectorAll('time[data-ts]').forEach(el => {
-  const d = new Date(el.dataset.ts * 1000); el.textContent = d.toLocaleString([], fmt); el.title = d.toISOString();
+function localTimes(root) {
+  root.querySelectorAll('time[data-ts]').forEach(el => {
+    const d = new Date(el.dataset.ts * 1000); el.textContent = d.toLocaleString([], fmt); el.title = d.toISOString();
+  });
+}
+localTimes(document);
+// "Show more" under Completed: fetch the longer list and swap the rows in, without a page reload.
+document.addEventListener('click', async ev => {
+  const a = ev.target.closest('#more-completed a');
+  if (!a) return;
+  ev.preventDefault();
+  a.textContent = 'Loading…';
+  try {
+    const res = await fetch(a.href);
+    if (!res.ok) throw new Error(res.status);
+    const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
+    const rows = doc.getElementById('completed');
+    localTimes(rows);
+    document.getElementById('completed').replaceChildren(...rows.childNodes);
+    const more = doc.getElementById('more-completed');
+    document.getElementById('more-completed').replaceWith(more || '');
+  } catch (err) {
+    location.href = a.href;  // fall back to a normal page load
+  }
 });
 const countdowns = [...document.querySelectorAll('[data-countdown]')];
 function tick() {

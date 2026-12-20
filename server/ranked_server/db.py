@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS players (
@@ -25,6 +26,7 @@ CREATE TABLE IF NOT EXISTS windows (
     game_version     TEXT,
     character        TEXT,
     maps             TEXT,      -- per-act maps rebuilt from the seed by tools/MapGen (backfill)
+    early_view       INTEGER NOT NULL DEFAULT 0,  -- admin switch: finished runs viewable before the deadline
     created_at       INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS windows_time ON windows (starts_at, ends_at);
@@ -66,7 +68,9 @@ CREATE TABLE IF NOT EXISTS schedules (
     characters            TEXT,                       -- comma-separated pool; NULL = all
     game_version          TEXT,
     enabled               INTEGER NOT NULL DEFAULT 1,
-    created_at            INTEGER NOT NULL
+    created_at            INTEGER NOT NULL,
+    timezone              TEXT,                       -- IANA name start_time and weekdays are in; NULL = UTC
+    early_view            INTEGER NOT NULL DEFAULT 0  -- the windows it creates start with early run viewing
 );
 
 CREATE TABLE IF NOT EXISTS meta (
@@ -98,6 +102,17 @@ class Database:
             self._conn.execute("ALTER TABLE windows ADD COLUMN maps TEXT")
         if "schedule_id" not in cols:  # databases created before recurring schedules lived in the DB
             self._conn.execute("ALTER TABLE windows ADD COLUMN schedule_id INTEGER")
+        if "early_view" not in cols:  # databases created before run visibility was per window
+            self._conn.execute("ALTER TABLE windows ADD COLUMN early_view INTEGER NOT NULL DEFAULT 0")
+            # It used to be one global switch: carry an "on" over to the windows that aren't final yet.
+            if self._conn.execute("SELECT 1 FROM meta WHERE key = 'early_viewing' AND value = '1'").fetchone():
+                self._conn.execute("UPDATE windows SET early_view = 1 WHERE submit_deadline > ?", (int(time.time()),))
+            self._conn.execute("DELETE FROM meta WHERE key = 'early_viewing'")
+        sched_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(schedules)")}
+        if "timezone" not in sched_cols:  # databases created before schedules had a time zone (they were UTC)
+            self._conn.execute("ALTER TABLE schedules ADD COLUMN timezone TEXT")
+        if "early_view" not in sched_cols:
+            self._conn.execute("ALTER TABLE schedules ADD COLUMN early_view INTEGER NOT NULL DEFAULT 0")
         self.lock = threading.RLock()
 
     def execute(self, sql: str, params: tuple | dict = ()) -> sqlite3.Cursor:

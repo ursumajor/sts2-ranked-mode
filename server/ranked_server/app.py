@@ -74,6 +74,16 @@ class WindowCreateRequest(BaseModel):
 # ---------- app factory ----------
 
 
+# A daily score is victory, floors, badges and time packed into one number (validation.encode_daily_score).
+# Rank only on the first two: players with the same result who reached the same floor tie. Badges and time
+# still order the list within a tie.
+TIER_DIVISOR = 1_000_000
+
+
+def rank_tier(score: int) -> int:
+    return score // TIER_DIVISOR
+
+
 def create_app(settings: Settings | None = None, clock: Callable[[], int] = win.now) -> FastAPI:
     if settings is None:
         load_env_file()
@@ -238,10 +248,11 @@ def create_app(settings: Settings | None = None, clock: Callable[[], int] = win.
             )
             rank = None
             if checked.valid:
+                # Ties: everyone with the same result and floor shares a rank (see rank_tier).
                 better = db.one(
                     "SELECT COUNT(*) AS n FROM runs WHERE window_id = ? AND status = 'finished' AND valid = 1"
-                    " AND (score > ? OR (score = ? AND finished_at < ?))",
-                    (window["id"], checked.score, checked.score, now),
+                    " AND score / ? > ?",
+                    (window["id"], TIER_DIVISOR, rank_tier(checked.score)),
                 )
                 rank = better["n"] + 1
         return {"accepted": True, "valid": checked.valid, "flags": checked.flags, "score": checked.score, "rank": rank}
@@ -254,9 +265,14 @@ def create_app(settings: Settings | None = None, clock: Callable[[], int] = win.
             " ORDER BY r.score DESC, r.finished_at ASC",
             (window_id,),
         )
+        ranks, prev = [], None
+        for i, r in enumerate(rows):  # competition ranking: 1, 2, 2, 4
+            tier = rank_tier(r["score"])
+            ranks.append(ranks[-1] if tier == prev else i + 1)
+            prev = tier
         return [
             {
-                "rank": i + 1,
+                "rank": ranks[i],
                 "player": r["player_name"],
                 "score": r["score"],
                 "victory": bool(r["victory"]),
@@ -368,7 +384,7 @@ def create_app(settings: Settings | None = None, clock: Callable[[], int] = win.
     # ---------- HTML leaderboard ----------
 
     @app.get("/", response_class=HTMLResponse)
-    def index(window_id: str | None = Query(default=None)):
+    def index(window_id: str | None = Query(default=None), completed: int = Query(default=10, ge=1, le=1000)):
         if window_id:  # old links: /?window_id=X
             return RedirectResponse(f"/windows/{quote(window_id, safe='')}", status_code=301)
         now = t()
@@ -383,27 +399,24 @@ def create_app(settings: Settings | None = None, clock: Callable[[], int] = win.
             "          ROW_NUMBER() OVER (PARTITION BY r.window_id ORDER BY r.score DESC, r.finished_at ASC) AS rn"
             "   FROM runs r JOIN players p ON p.id = r.player_id WHERE r.status = 'finished' AND r.valid = 1"
             " ) l ON l.window_id = w.id AND l.rn = 1"
-            " WHERE w.starts_at > ? OR w.ends_at > ? OR w.id IN ("
-            "   SELECT id FROM windows WHERE ends_at <= ? ORDER BY starts_at DESC LIMIT 30)"
+            # Everything not yet final, plus one more completed window than shown (to know if there are more).
+            " WHERE w.submit_deadline > ? OR w.id IN ("
+            "   SELECT id FROM windows WHERE submit_deadline <= ? ORDER BY starts_at DESC LIMIT ?)"
             " ORDER BY w.starts_at",
-            (now, now, now),
+            (now, now, completed + 1),
         )
-        return render_home([dict(r) for r in rows], now, mod_url=settings.mod_url)
-
-    def early_viewing() -> bool:
-        """Admin switch: finished runs are viewable before their window's submit deadline."""
-        return db.get_meta("early_viewing") == "1"
+        return render_home([dict(r) for r in rows], now, mod_url=settings.mod_url, completed_limit=completed)
 
     def viewer_data(run_id: str, *, public: bool) -> dict | None:
         row = db.one(
-            "SELECT r.*, p.name AS player_name, w.submit_deadline, w.maps AS window_maps, w.seed AS window_seed"
+            "SELECT r.*, p.name AS player_name, w.submit_deadline, w.maps AS window_maps, w.seed AS window_seed, w.early_view"
             " FROM runs r JOIN players p ON p.id = r.player_id JOIN windows w ON w.id = r.window_id WHERE r.id = ?",
             (run_id,),
         )
         if row is None or row["run_json"] is None:
             return None
         seed_public = t() >= row["submit_deadline"]
-        if public and (not row["valid"] or not (seed_public or early_viewing())):
+        if public and (not row["valid"] or not (seed_public or row["early_view"])):
             return None
         meta = {
             "player": row["player_name"],
@@ -478,7 +491,8 @@ def create_app(settings: Settings | None = None, clock: Callable[[], int] = win.
             board = leaderboard(window_id)
         except HTTPException:
             return HTMLResponse(render_not_found(), 404)
-        return render_window(board, t(), early_viewing=early_viewing())
+        early = db.one("SELECT early_view FROM windows WHERE id = ?", (window_id,))
+        return render_window(board, t(), early_viewing=bool(early and early["early_view"]))
 
     return app
 

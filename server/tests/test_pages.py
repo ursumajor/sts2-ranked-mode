@@ -96,3 +96,39 @@ def test_unsubmitted_runs_stop_counting_as_playing_once_results_are_final():
 def test_home_links_to_mod_download():
     page = client(Clock(T)).get("/").text
     assert "href='https://github.com/ursumajor/sts2-ranked-mode/releases/latest'>Download the mod</a>" in page
+
+
+def test_completed_shows_ten_with_show_more():
+    c = client(Clock(T))
+    for day in range(1, 16):  # 15 completed fixed windows earlier in November
+        start = int(datetime(2026, 11, day, 1, 0, tzinfo=timezone.utc).timestamp())
+        c.post("/api/v1/admin/windows", headers={"X-Admin-Key": "k"},
+               json={"id": f"old-{day:02d}", "starts_at": start, "ends_at": start + 3600, "submit_deadline": start + 3600})
+    done = section(c.get("/").text, "Completed")
+    assert done.count("<tr><td><span class='tag completed'>") == 10
+    assert "old-15" in done and "href='/?completed=30'>Show more</a>" in done
+    more = section(c.get("/?completed=30").text, "Completed")
+    assert "old-01" in more and "id=more-completed" not in more
+
+
+def test_same_result_and_floor_share_a_rank():
+    clock = Clock(T)
+    c = client(clock)
+    results = {}
+    for steam, name, floors, run_time in (("1", "Alice", 12, 500), ("2", "Bob", 12, 900), ("3", "Cara", 15, 999),
+                                          ("4", "Dan", 3, 100)):
+        tok = c.post("/api/v1/register", json={"steam_id": steam, "name": name}).json()["token"]
+        auth = {"Authorization": f"Bearer {tok}"}
+        start = c.post("/api/v1/runs/start", headers=auth,
+                       json={"window_id": "daily-2026-11-25", "game_version": "v", "mod_version": "m"}).json()
+        started = clock.t
+        clock.t += 1000
+        run = {"rng": {"seed": start["seed"]}, "players": [{"character_id": "CHARACTER.IRONCLAD"}], "game_mode": "dread",
+               "map_point_history": [[{}] * floors], "start_time": started, "run_time": run_time, "win_time": 0, "num_reloads": 0}
+        r = c.post(f"/api/v1/runs/{start['run_id']}/finish", headers=auth, json={
+            "victory": False, "abandoned": False, "score": encode_daily_score(False, floors, 0, run_time),
+            "game_version": "v", "mod_version": "m", "run": run}).json()
+        results[name] = r["rank"]
+    assert results == {"Alice": 1, "Bob": 1, "Cara": 1, "Dan": 4}  # rank at the moment each one submitted
+    board = c.get("/api/v1/leaderboard?window_id=daily-2026-11-25").json()["entries"]
+    assert [(e["player"], e["rank"]) for e in board] == [("Cara", 1), ("Alice", 2), ("Bob", 2), ("Dan", 4)]
