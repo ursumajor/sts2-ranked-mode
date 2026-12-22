@@ -119,7 +119,26 @@ def render_home(windows: list[dict], now: int, *, mod_url: str = "", completed_l
     return _page("STS2 Ranked", body)
 
 
-def render_window(board: dict, now: int, *, early_viewing: bool = False) -> str:
+def _live_table(live: list[dict], now: int) -> str:
+    """Runs in progress, with links to the live view (mod 0.5.0+ sends a snapshot every room)."""
+    if not live:
+        return ""
+    rows = ""
+    for r in live:
+        if r["has_live"]:
+            ago = max(0, now - (r["live_at"] or now))
+            updated = "just now" if ago < 60 else f"{ago // 60} min ago" if ago < 3600 else f"{ago // 3600} h ago"
+            progress = f"Act {max(1, r['act'])} · floor {r['floors']}"
+            link = f"<a href='/runs/{e(r['run_id'])}/live'>Watch</a>"
+        else:
+            updated, progress, link = "", "<span class=muted>starting…</span>", "<span class=muted>no live data</span>"
+        rows += f"<tr><td><span class=live-dot></span>{e(r['player'])}</td><td>{progress}</td><td class=muted>{updated}</td><td>{link}</td></tr>"
+    return f"""<h2>Playing now</h2>
+<table><thead><tr><th>Player</th><th>Progress</th><th>Updated</th><th>Live</th></tr></thead><tbody>{rows}</tbody></table>
+<h2>Finished</h2>"""
+
+
+def render_window(board: dict, now: int, *, early_viewing: bool = False, live: list[dict] | None = None) -> str:
     w = board["window"]
     state = window_state(w, now)
     rows = ""
@@ -151,6 +170,7 @@ def render_window(board: dict, now: int, *, early_viewing: bool = False) -> str:
 <h1>{e(w['id'])} {_tag(state)}</h1>
 <p class=muted>{e(_character(w.get('character')))} · {_time(w['starts_at'])} → {_time(w['ends_at'])}<br>
 {when}{f" · {board['in_progress']} in progress" if state != "completed" else ""}{seed}</p>
+{_live_table(live or [], now) if state != "completed" else ""}
 <table><thead><tr><th class=n>#</th><th>Player</th><th>Result</th><th class=n>Floors</th>
 <th class=n>Time</th>{"<th>Run</th>" if files_public else ""}</tr></thead><tbody>{rows}</tbody></table>
 """
@@ -190,6 +210,9 @@ background:#88888822;color:var(--muted);border:1px solid #88888844}
 .tag.upcoming{background:#c9a84c22;color:var(--gold);border-color:#c9a84c44}
 .tag.completed{background:#88888822;color:var(--muted);border-color:#88888844}
 .tag.grace{background:#5cb85c11;color:var(--ok);border-color:#5cb85c55;border-style:dashed}
+.live-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--bad);margin-right:.5rem;
+vertical-align:middle;box-shadow:0 0 6px var(--bad);animation:pulse 1.6s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.35}}
 /* Home page: identical column widths in every section so they line up. */
 table.runs{table-layout:fixed} table.runs td{overflow:hidden;text-overflow:ellipsis}
 table.runs th:nth-child(1){width:110px} table.runs th:nth-child(2){width:20%} table.runs th:nth-child(3){width:13%}

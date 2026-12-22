@@ -84,7 +84,7 @@ def test_viewer_endpoints_respect_deadline_and_backfill():
     # Admin sees it any time, and the backfill list offers this window.
     c.post("/admin/login", data={"key": "k"})
     assert c.get(f"/admin/runs/{rid}/viewer.json").status_code == 200
-    assert "fetch('viewer.json'" in c.get(f"/admin/runs/{rid}/view").text
+    assert "'viewer.json'" in c.get(f"/admin/runs/{rid}/view").text
     todo = c.get("/api/v1/admin/backfill", headers={"X-Admin-Key": "k"}).json()
     assert todo == [{"window_id": "daily-2026-11-25", "run_id": rid}]
     assert c.get(f"/admin/runs/{rid}/viewer.json").json()["acts"][0]["quality"] == "no_map"

@@ -7,11 +7,13 @@ A Slay the Spire 2 mod plus a small server that run **time-windowed ranked Dread
   secret seed**. The server sends the seed only when they press Embark.
 - **One attempt** per player per window.
 - **The seed is hidden** in the run UI, in run history and in the game log.
-- **Ranked runs can't be continued from a save.** You can only abandon them, which submits the result.
+- **Save & quit resumes at your last action (0.5.0 beta).** Continue works for ranked runs. Mid-fight, the
+  mod replays your recorded inputs onto the room's starting state, so quitting never rolls a fight back.
+- **Live view (0.5.0 beta):** runs in progress can be watched on the website, refreshed every room.
 - At the end of the run (victory, death or abandon), the **full run data is sent to the server**. The server
   checks it and ranks it.
 
-Built against game **v0.113.1** (Early Access). Patches target `sts2.dll` internals and may need updating
+Built against game **v0.115.0** (Early Access; 0.4.x targeted v0.113.1). Patches target `sts2.dll` internals and may need updating
 after game patches.
 
 ```
@@ -47,7 +49,7 @@ You need the .NET 9 SDK. It was installed for this machine at `~/.dotnet`: `expo
 ```bash
 cd mod/RankedMode
 dotnet build -c Release -t:Install      # copies RankedMode.dll + RankedMode.json to <game>/mods/RankedMode/
-# or: ../package.sh  → dist/RankedMode-0.4.1.zip, which players unzip into <game>/mods/
+# or: ../package.sh  → dist/RankedMode-<version>.zip, which players unzip into <game>/mods/
 ```
 
 On first launch the game asks you to agree to loading mods. Note that **when STS2 first runs modded, it
@@ -159,7 +161,8 @@ a Cloudflare Access policy on `/admin*` only. Don't put one on `/api/*`.
 | `GET /api/v1/status` | optional auth | server time, current window (with `setup_key`, and `your_run` if authed), next window |
 | `POST /api/v1/register` | – | `{steam_id, name}` → `{token}` (409 if that Steam ID is already registered) |
 | `POST /api/v1/runs/start` | bearer | `{window_id, game_version, mod_version}` → `{run_id, seed}`. Uses up the attempt. |
-| `POST /api/v1/runs/{id}/finish` | bearer | `{victory, abandoned, score, game_version, mod_version, run}` → `{valid, flags, rank}` |
+| `POST /api/v1/runs/{id}/finish` | bearer | `{victory, abandoned, score, game_version, mod_version, run, run_file?, map_log?, continues?, resume_log?}` → `{valid, flags, rank}` |
+| `POST /api/v1/runs/{id}/progress` | bearer | live view snapshot `{run, map_log?, mod_version}` (seed stripped; ignored once finished) |
 | `GET /api/v1/leaderboard?window_id=` | – | ranked entries for a window (default: latest started) |
 | `GET /api/v1/windows` | – | recent windows |
 | `POST /api/v1/admin/windows` | admin | `{starts_at, ends_at, id?, seed?, character?, game_version?, submit_grace_minutes?}` (no overlaps) |
@@ -213,6 +216,35 @@ RANKED_ADMIN_KEY=... python3 tools/backfill_maps.py          # --server defaults
 dotnet tools/MapGen/bin/Release/net9.0/mapgen.dll --verify <current_run.save>   # sanity check: "OK"
 ```
 
+## Save & quit mid-fight (0.5.0 beta)
+
+The game itself only saves at room entry, so normally quitting mid-fight restarts the fight. The game also
+records every fight for its multiplayer replay tool (`CombatReplayWriter`): the state at room entry plus every
+action and choice. Combat is deterministic, so the mod uses that:
+
+- **While fighting**, after every input (card, potion, end turn, selection) it writes your inputs to
+  `<user data>/ranked_mode/combat_resume.bin`, *before* the input takes effect.
+- **On Continue**, the game loads its room-entry save and starts the fight as usual. The mod sets the game's
+  internal action/choice ids back to what they were, then feeds your inputs back in Instant mode behind a
+  "Resuming fight…" overlay, answering selection screens with your recorded picks. You land exactly where you
+  quit, with the same hand and intents. Quitting while a selection screen is open brings that screen back.
+- Fights that start inside an event aren't resumed (they restart, as in the base game). Neither are logs from
+  another game version.
+- The game's checksums are compared during the replay. If anything diverges or times out, the run gets the
+  `resume_failed` flag (review only) and a toast says so.
+
+Each Continue increments the game's `num_reloads`. The mod reports how many Continues it did (`continues`), and
+the server only flags `reloaded` when `num_reloads` is higher than that.
+
+## Live view (0.5.0 beta)
+
+Each time the game saves the ranked run (every room), the mod sends the save, minus its seed, to
+`/api/v1/runs/<id>/progress`. A window's page lists runs in progress under **Playing now** with a **Watch**
+link to `/runs/<id>/live`: the run viewer with a LIVE badge, current HP and gold, the map and path so far, and
+every floor's details. It reloads within 15 seconds of the player reaching a new room, and shows the final run
+(without the seed until the deadline) once it's submitted. Nothing is shown during a fight, because the game only
+saves between rooms. Live view isn't gated: anyone can watch, which also reveals the seed's map and rooms.
+
 ## Scoring and server-side checks
 
 Score is the game's own daily score (`ScoreUtility.CalculateDailyScore`). In order of priority it counts
@@ -225,7 +257,7 @@ review it:
 
 | flag | meaning |
 |---|---|
-| `reloaded` | `num_reloads > 0`: the save was loaded at some point |
+| `reloaded` | `num_reloads` is higher than the Continues the mod reports: the save was loaded some other way |
 | `start_time_mismatch` | the run's start time doesn't match when the seed was issued |
 | `run_time_exceeds_wall_clock` | in-game time is longer than the real time since the seed was issued |
 | `late` | submitted after the window's submit deadline |
@@ -234,6 +266,9 @@ review it:
 | `run_file_mismatch` / `run_file_invalid` | the uploaded `.run` file doesn't describe this run, or isn't valid JSON |
 | `custom_game`, `debug_command` | self-explanatory |
 
+`resume_failed` (a mid-fight resume didn't restore the fight exactly) is shown to admins but doesn't keep the
+run off the leaderboard during the 0.5.0 beta.
+
 ## Anti-cheat: what this does and doesn't stop
 
 All of this runs on the player's machine, so it raises the effort needed to cheat but can't prevent it.
@@ -241,7 +276,7 @@ All of this runs on the player's machine, so it raises the effort needed to chea
 **Stopped or caught:**
 - seeing or sharing the seed casually (UI, run history and log are redacted);
 - scouting the seed before your attempt (it's only revealed at Embark, and Embark uses up the attempt);
-- save-scumming (Continue is blocked, and any reload shows up as `num_reloads`);
+- save-scumming (Continue resumes at your last action, and any reload outside the mod shows up in `num_reloads`);
 - playing outside the window or retrying;
 - uploading a different seed;
 - inflating floors or victory.
@@ -284,7 +319,11 @@ needs a real playthrough:
 3. Ranked opens the Dread screen with the RANKED banner and countdown. Only the assigned character can be selected, and the rotation tickbox is hidden.
 4. Back out, then reopen. It should still be allowed, because no attempt is used before Embark.
 5. Embark: the run starts. The bottom-corner seed label (version-info hotkey) shows `RANKED`, and `godot.log` shows `<ranked-seed>`.
-6. Save & quit: on the main menu Continue is disabled and clicking it shows the popup. Abandon: a toast shows "submitted", and the run appears on `/`.
+6. Save & quit mid-fight after playing a few cards (including one with a selection, e.g. exhaust a card), then
+   Continue: "Resuming fight…" shows briefly and you're back with the same hand, energy, HP and intents.
+   Repeat during a later turn and with a selection screen open. Abandon: a toast shows "submitted", and the
+   run appears on `/`.
+6b. While playing, the window page lists you under **Playing now**; **Watch** shows the run and updates each room.
 7. Ranked again in the same window: "Already played".
 8. Run history: the seed shows `HIDDEN (ranked)`.
 9. Normal Dread still lets you pick any character and shows the rotation option.

@@ -43,6 +43,10 @@ internal static class RankedApi
     public static Task<JsonNode> Finish(string runId, string payload) =>
         Send(HttpMethod.Post, $"/api/v1/runs/{Uri.EscapeDataString(runId)}/finish", payload);
 
+    /// <summary>Live view snapshot of the run in progress (seed removed).</summary>
+    public static Task<JsonNode> Progress(string runId, string payload) =>
+        Send(HttpMethod.Post, $"/api/v1/runs/{Uri.EscapeDataString(runId)}/progress", payload);
+
     /// <summary>Registers this Steam account with the server once and stores the returned token.</summary>
     public static async Task EnsureRegistered()
     {

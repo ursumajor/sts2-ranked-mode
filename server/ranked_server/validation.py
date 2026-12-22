@@ -29,6 +29,9 @@ INVALIDATING_FLAGS = {
     "run_file_mismatch",
 }
 
+# Shown to admins but not disqualifying (mod 0.5.0 beta): a mid-combat resume didn't restore the fight exactly.
+REVIEW_FLAGS = {"resume_failed"}
+
 START_TIME_TOLERANCE_BEFORE = 300  # run's start_time may be at most 5 min before /runs/start
 START_TIME_TOLERANCE_AFTER = 900  # ...and at most 15 min after (loading, character screens)
 
@@ -83,7 +86,10 @@ def check_run(
     window: dict,
     started_at: int,
     received_at: int,
+    allowed_reloads: int = 0,
 ) -> CheckedRun:
+    """allowed_reloads: Continues the mod reports doing itself (0.5.0+). Each one increments the game's
+    num_reloads; reloads beyond that number mean the save was loaded some other way."""
     seed = (run.get("rng") or {}).get("seed")
     if not seed or seed != window["seed"]:
         raise RejectedRun("run seed does not match this window")
@@ -100,7 +106,7 @@ def check_run(
     floors = sum(len(act) for act in history)
     run_time = int((run.get("win_time") if victory else run.get("run_time")) or 0)
 
-    if int(run.get("num_reloads") or 0) > 0:
+    if int(run.get("num_reloads") or 0) > max(0, allowed_reloads):
         flags.append("reloaded")
     if run.get("is_custom_game"):
         flags.append("custom_game")

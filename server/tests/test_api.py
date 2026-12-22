@@ -278,3 +278,67 @@ def test_admin_sets_character(client, clock):
         json={"id": "fool-night", "starts_at": start_, "ends_at": start_ + 3600, "character": "CHARACTER.FOOL"},
     )
     assert r.status_code == 201 and r.json()["character"] == "CHARACTER.FOOL"
+
+
+def finish_with(client, auth, run_id, run, **extra):
+    floors = sum(len(a) for a in run["map_point_history"])
+    body = {"victory": False, "abandoned": False, "score": encode_daily_score(False, floors, 3, run["run_time"]),
+            "game_version": "v0.113.1", "mod_version": "0.5.0-beta", "run": run, **extra}
+    return client.post(f"/api/v1/runs/{run_id}/finish", headers=auth, json=body)
+
+
+def test_mod_continues_allow_reloads(client, clock):
+    a = register(client)
+    r = start(client, a).json()
+    clock.t += 700
+    res = finish_with(client, a, r["run_id"], make_run(r["seed"], reloads=2), continues=2,
+                      resume_log=[{"ok": True, "replayed": 14}]).json()
+    assert res["valid"] and res["flags"] == []
+
+
+def test_reloads_beyond_mod_continues_flagged(client, clock):
+    a = register(client)
+    r = start(client, a).json()
+    clock.t += 700
+    res = finish_with(client, a, r["run_id"], make_run(r["seed"], reloads=3), continues=1).json()
+    assert not res["valid"] and "reloaded" in res["flags"]
+
+
+def test_failed_resume_is_flagged_for_review_only(client, clock):
+    a = register(client)
+    r = start(client, a).json()
+    clock.t += 700
+    res = finish_with(client, a, r["run_id"], make_run(r["seed"], reloads=1), continues=1,
+                      resume_log=[{"ok": False, "error": "timed out"}]).json()
+    assert res["valid"] and res["flags"] == ["resume_failed"]
+
+
+def test_live_progress_and_view(client, clock):
+    a, b = register(client, "1", "Alice"), register(client, "2", "Bob")
+    r = start(client, a).json()
+    rid = r["run_id"]
+    assert client.get(f"/runs/{rid}/live").status_code == 404  # nothing sent yet
+
+    snap = make_run(r["seed"], floors=(5,))
+    snap["players"][0].update(current_hp=61, max_hp=80, gold=123)
+    assert client.post(f"/api/v1/runs/{rid}/progress", headers=b, json={"run": snap}).status_code == 404
+    res = client.post(f"/api/v1/runs/{rid}/progress", headers=a, json={"run": snap, "mod_version": "0.5.0-beta"})
+    assert res.json() == {"accepted": True}
+
+    live = client.get(f"/runs/{rid}/live.json").json()
+    assert live["run"]["live"] and live["run"]["floors"] == 5 and live["run"]["player"] == "Alice"
+    assert (live["run"]["hp"], live["run"]["max_hp"], live["run"]["gold"]) == (61, 80, 123)
+    assert live["run"]["seed"] is None and r["seed"] not in client.get(f"/runs/{rid}/live.json").text
+    assert "live.json" in client.get(f"/runs/{rid}/live").text
+
+    window_id = client.get("/api/v1/status").json()["current_window"]["id"]
+    page = client.get(f"/windows/{window_id}").text
+    assert "Playing now" in page and f"/runs/{rid}/live" in page and "floor 5" in page
+
+    # Once finished, the live page shows the final run (still without the seed) and snapshots are ignored.
+    clock.t += 700
+    assert finish(client, a, rid, make_run(r["seed"], floors=(6,))).json()["valid"]
+    final = client.get(f"/runs/{rid}/live.json").json()
+    assert final["run"]["finished"] and not final["run"]["live"] and final["run"]["seed"] is None
+    assert client.post(f"/api/v1/runs/{rid}/progress", headers=a, json={"run": snap}).json() == {"accepted": False}
+    assert "Playing now" not in client.get(f"/windows/{window_id}").text

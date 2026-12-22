@@ -54,6 +54,17 @@ class FinishRequest(BaseModel):
     run_file: str | None = Field(default=None, max_length=2_000_000)
     # Per-act maps and visited coordinates captured by the mod (0.4.0+): {"acts": {"0": {"map": ..., "visited": [...]}}}
     map_log: dict[str, Any] | None = None
+    # Mod 0.5.0+: Continues done through the mod, and what happened at each mid-combat resume.
+    continues: int = Field(default=0, ge=0, le=10_000)
+    resume_log: list[dict[str, Any]] | None = Field(default=None, max_length=1000)
+
+
+class ProgressRequest(BaseModel):
+    """Live view snapshot (mod 0.5.0+): the run save as of the latest room, without its seed."""
+
+    run: dict[str, Any]
+    map_log: dict[str, Any] | None = None
+    mod_version: str = Field(default="", max_length=32)
 
 
 class WindowMapsRequest(BaseModel):
@@ -218,14 +229,18 @@ def create_app(settings: Settings | None = None, clock: Callable[[], int] = win.
                     window=window,
                     started_at=row["started_at"],
                     received_at=now,
+                    allowed_reloads=body.continues,
                 )
             except RejectedRun as e:
                 raise HTTPException(422, str(e))
             checked.flags.extend(check_run_file(body.run_file, body.run, window))
+            if any(not entry.get("ok", True) for entry in body.resume_log or []):
+                checked.flags.append("resume_failed")
             db.execute(
                 "UPDATE runs SET status = 'finished', finished_at = ?, victory = ?, abandoned = ?, floors = ?,"
                 " badges = ?, run_time = ?, score = ?, ascension = ?, character = ?, valid = ?, flags = ?,"
-                " game_version = ?, mod_version = ?, run_json = ?, run_file = ?, map_log = ? WHERE id = ?",
+                " game_version = ?, mod_version = ?, run_json = ?, run_file = ?, map_log = ?, resume_log = ?,"
+                " live_json = NULL, live_map_log = NULL WHERE id = ?",
                 (
                     now,
                     int(checked.victory),
@@ -243,6 +258,7 @@ def create_app(settings: Settings | None = None, clock: Callable[[], int] = win.
                     json.dumps(body.run, separators=(",", ":")),
                     body.run_file,
                     json.dumps(body.map_log, separators=(",", ":")) if body.map_log else None,
+                    json.dumps(body.resume_log, separators=(",", ":")) if body.resume_log else None,
                     run_id,
                 ),
             )
@@ -256,6 +272,32 @@ def create_app(settings: Settings | None = None, clock: Callable[[], int] = win.
                 )
                 rank = better["n"] + 1
         return {"accepted": True, "valid": checked.valid, "flags": checked.flags, "score": checked.score, "rank": rank}
+
+    @app.post(API + "/runs/{run_id}/progress")
+    def run_progress(run_id: str, body: ProgressRequest, player: dict = Depends(require_player)):
+        """Live view: store the latest snapshot of a run in progress. Never stores the seed."""
+        now = t()
+        if len(json.dumps(body.run)) > 3_000_000:
+            raise HTTPException(413, "snapshot too large")
+        run = dict(body.run)
+        if isinstance(run.get("rng"), dict):
+            run["rng"] = {k: v for k, v in run["rng"].items() if k != "seed"}
+        with db.lock:
+            row = db.one("SELECT player_id, status FROM runs WHERE id = ?", (run_id,))
+            if row is None or row["player_id"] != player["id"]:
+                raise HTTPException(404, "unknown run")
+            if row["status"] != "in_progress":
+                return {"accepted": False}
+            db.execute(
+                "UPDATE runs SET live_json = ?, live_map_log = ?, live_at = ? WHERE id = ?",
+                (
+                    json.dumps(run, separators=(",", ":")),
+                    json.dumps(body.map_log, separators=(",", ":")) if body.map_log else None,
+                    now,
+                    run_id,
+                ),
+            )
+        return {"accepted": True}
 
     def leaderboard_rows(window_id: str) -> list[dict]:
         rows = db.all(
@@ -455,6 +497,74 @@ def create_app(settings: Settings | None = None, clock: Callable[[], int] = win.
 
     app.state.viewer_data = viewer_data
 
+    def live_data(run_id: str) -> dict | None:
+        """Live view: the latest snapshot of a run in progress, or the final run once it's finished.
+        The seed is never included before the submit deadline."""
+        row = db.one(
+            "SELECT r.id, r.status, r.valid, r.live_json, r.live_map_log, r.live_at, r.window_id,"
+            " p.name AS player_name, w.maps AS window_maps, w.character AS window_character"
+            " FROM runs r JOIN players p ON p.id = r.player_id JOIN windows w ON w.id = r.window_id WHERE r.id = ?",
+            (run_id,),
+        )
+        if row is None:
+            return None
+        if row["status"] == "finished":
+            if not row["valid"]:
+                return None
+            data = viewer_data(run_id, public=False)
+            if data is None:
+                return None
+            data["run"]["live"] = False
+            data["run"]["finished"] = True
+            return _hide_unpublished_seed(data, run_id)
+        if not row["live_json"]:
+            return None
+        run = json.loads(row["live_json"])
+        players = run.get("players") or [{}]
+        history = run.get("map_point_history") or []
+        meta = {
+            "player": row["player_name"],
+            "character": players[0].get("character_id") or row["window_character"],
+            "victory": False,
+            "abandoned": False,
+            "floors": sum(len(a) for a in history),
+            "run_time": run.get("run_time"),
+            "ascension": run.get("ascension"),
+            "window_id": row["window_id"],
+            "seed": None,
+            "live": True,
+            "finished": False,
+            "live_at": row["live_at"],
+            "hp": players[0].get("current_hp"),
+            "max_hp": players[0].get("max_hp"),
+            "gold": players[0].get("gold"),
+        }
+        return build_viewer(
+            run,
+            json.loads(row["live_map_log"]) if row["live_map_log"] else None,
+            json.loads(row["window_maps"]) if row["window_maps"] else None,
+            meta,
+        )
+
+    def _hide_unpublished_seed(data: dict, run_id: str) -> dict:
+        row = db.one("SELECT w.submit_deadline FROM runs r JOIN windows w ON w.id = r.window_id WHERE r.id = ?", (run_id,))
+        if row is None or t() < row["submit_deadline"]:
+            data["run"]["seed"] = None
+        return data
+
+    @app.get("/runs/{run_id}/live.json")
+    def live_json(run_id: str):
+        data = live_data(run_id)
+        if data is None:
+            raise HTTPException(404, "no live data for this run")
+        return data
+
+    @app.get("/runs/{run_id}/live", response_class=HTMLResponse)
+    def live_page(run_id: str):
+        if live_data(run_id) is None:
+            return HTMLResponse(render_not_found(), 404)
+        return HTMLResponse(VIEWER_HTML)
+
     @app.put(API + "/admin/windows/{window_id}/maps", dependencies=[Depends(require_admin)])
     def admin_put_window_maps(window_id: str, body: WindowMapsRequest):
         with db.lock:
@@ -492,7 +602,16 @@ def create_app(settings: Settings | None = None, clock: Callable[[], int] = win.
         except HTTPException:
             return HTMLResponse(render_not_found(), 404)
         early = db.one("SELECT early_view FROM windows WHERE id = ?", (window_id,))
-        return render_window(board, t(), early_viewing=bool(early and early["early_view"]))
+        live = []
+        for r in db.all(
+            "SELECT r.id, r.live_json, r.live_at, p.name FROM runs r JOIN players p ON p.id = r.player_id"
+            " WHERE r.window_id = ? AND r.status = 'in_progress' ORDER BY r.started_at",
+            (board["window"]["id"],),
+        ):
+            history = (json.loads(r["live_json"]).get("map_point_history") or []) if r["live_json"] else []
+            live.append({"run_id": r["id"], "player": r["name"], "floors": sum(len(a) for a in history),
+                         "act": len(history), "live_at": r["live_at"], "has_live": bool(r["live_json"])})
+        return render_window(board, t(), early_viewing=bool(early and early["early_view"]), live=live)
 
     return app
 

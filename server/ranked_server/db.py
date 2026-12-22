@@ -53,6 +53,10 @@ CREATE TABLE IF NOT EXISTS runs (
     run_json       TEXT,
     run_file       TEXT,      -- the game's own run history file (<start_time>.run), verbatim
     map_log        TEXT,      -- per-act maps and visited coordinates captured by the mod (0.4.0+)
+    resume_log     TEXT,      -- mid-combat resumes reported by the mod (0.5.0+)
+    live_json      TEXT,      -- latest in-progress snapshot for the live view (0.5.0+, seed removed)
+    live_map_log   TEXT,
+    live_at        INTEGER,
     UNIQUE (window_id, player_id)
 );
 CREATE INDEX IF NOT EXISTS runs_board ON runs (window_id, status, valid, score);
@@ -98,6 +102,9 @@ class Database:
             self._conn.execute("ALTER TABLE runs ADD COLUMN run_file TEXT")
         if "map_log" not in run_cols:  # databases created before the mod sent map logs
             self._conn.execute("ALTER TABLE runs ADD COLUMN map_log TEXT")
+        for col, kind in (("resume_log", "TEXT"), ("live_json", "TEXT"), ("live_map_log", "TEXT"), ("live_at", "INTEGER")):
+            if col not in run_cols:  # databases created before mod 0.5.0
+                self._conn.execute(f"ALTER TABLE runs ADD COLUMN {col} {kind}")
         if "maps" not in cols:  # databases created before map backfill
             self._conn.execute("ALTER TABLE windows ADD COLUMN maps TEXT")
         if "schedule_id" not in cols:  # databases created before recurring schedules lived in the DB

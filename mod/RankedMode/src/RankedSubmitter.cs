@@ -55,15 +55,14 @@ internal static class RankedSubmitter
             }
             _runFile = null;
             _runFileSeed = null;
-            var acts = new JsonObject();
-            foreach (var (act, entry) in RankedState.MapLog)
+            if (RankedState.MapLogJson() is { } mapLog)
             {
-                acts[act.ToString()] = new JsonObject { ["map"] = JsonNode.Parse(entry.Map), ["visited"] = JsonNode.Parse(entry.Visited) };
+                payload["map_log"] = mapLog;
             }
-            if (acts.Count > 0)
-            {
-                payload["map_log"] = new JsonObject { ["acts"] = acts };
-            }
+            // Continues done through the mod (0.5.0+): the server accepts num_reloads up to this number.
+            payload["continues"] = active.Continues;
+            payload["resume_log"] = active.ResumeLog.DeepClone();
+            RankedResume.Delete();
             RankedState.EnqueueSubmission(active.RunId, payload.ToJsonString());
             Log.Info($"[RankedMode] Queued ranked result (victory={victory}, abandoned={abandoned}).");
         }

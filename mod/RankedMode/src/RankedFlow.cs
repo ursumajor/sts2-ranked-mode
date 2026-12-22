@@ -197,6 +197,7 @@ internal static class RankedFlow
             string seed = res["seed"]!.GetValue<string>();
             string runId = res["run_id"]!.GetValue<string>();
             RankedState.BeginRun(runId, seed, RankedSession.WindowId!);
+            RankedResume.Delete();
             RankedSession.SecretSeed = seed;
 
             if (!GodotObject.IsInstanceValid(screen) || !RankedSession.ScreenActive)

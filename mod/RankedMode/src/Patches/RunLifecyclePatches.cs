@@ -69,7 +69,11 @@ internal static class DailyUploadPatch
     }
 }
 
-/// <summary>No resuming ranked runs: Continue is disabled, and abandoning submits the run as abandoned.</summary>
+/// <summary>
+/// Ranked runs can be continued (0.5.0): mid-fight saves resume at the last action (see RankedResume).
+/// Only the active ranked run of this install can be continued, since only it can be submitted.
+/// Abandoning submits the run as abandoned.
+/// </summary>
 [HarmonyPatch(typeof(NMainMenu))]
 internal static class MainMenuPatches
 {
@@ -77,6 +81,8 @@ internal static class MainMenuPatches
         Traverse.Create(menu).Field("_readRunSaveResult").GetValue<ReadSaveResult<SerializableRun>>()?.SaveData;
 
     private static bool IsRanked(SerializableRun? run) => RankedState.IsRankedSeed(run?.SerializableRng?.Seed);
+
+    private static bool IsContinuable(SerializableRun? run) => RankedState.IsActiveSeed(run?.SerializableRng?.Seed);
 
     /// <summary>Unlock everything on the modded profile before the main menu builds its buttons.</summary>
     [HarmonyPrefix]
@@ -87,7 +93,8 @@ internal static class MainMenuPatches
     [HarmonyPatch(nameof(NMainMenu.RefreshButtons))]
     private static void AfterRefreshButtons(NMainMenu __instance)
     {
-        if (IsRanked(SavedRun(__instance)))
+        var run = SavedRun(__instance);
+        if (IsRanked(run) && !IsContinuable(run))
         {
             Traverse.Create(__instance).Field("_continueButton").GetValue<NMainMenuTextButton>()?.SetEnabled(false);
         }
@@ -97,13 +104,20 @@ internal static class MainMenuPatches
     [HarmonyPatch("OnContinueButtonPressed")]
     private static bool BeforeContinue(NMainMenu __instance)
     {
-        if (!IsRanked(SavedRun(__instance)))
+        var run = SavedRun(__instance);
+        if (!IsRanked(run))
         {
             return true;
         }
-        RankedUi.Popup("Ranked run",
-            "Ranked runs can't be resumed from a save. Abandon the run to submit your result so far.");
-        return false;
+        if (!IsContinuable(run))
+        {
+            RankedUi.Popup("Ranked run",
+                "This ranked run isn't the active one on this install, so it can't be continued. Abandon it.");
+            return false;
+        }
+        RankedState.CountContinue();
+        RankedResume.PrepareForContinue(run!.SerializableRng?.Seed ?? "");
+        return true;
     }
 
     /// <summary>
@@ -168,15 +182,16 @@ internal static class RunFileCapturePatch
     }
 }
 
-/// <summary>Defense in depth: refuse to load a ranked save through any code path.</summary>
+/// <summary>Defense in depth: only the active ranked run can be loaded, and only through Continue.</summary>
 [HarmonyPatch(typeof(RunManager), nameof(RunManager.SetUpSavedSingleplayer))]
 internal static class BlockRankedLoadPatch
 {
     private static void Prefix(SerializableRun save)
     {
-        if (RankedState.IsRankedSeed(save?.SerializableRng?.Seed))
+        string? seed = save?.SerializableRng?.Seed;
+        if (RankedState.IsRankedSeed(seed) && !RankedState.IsActiveSeed(seed))
         {
-            throw new InvalidOperationException("Ranked runs cannot be continued from a save.");
+            throw new InvalidOperationException("Only the active ranked run can be continued.");
         }
     }
 }

@@ -15,6 +15,11 @@
   #header { background: #16213e; border-bottom: 1px solid #c9a84c44; padding: 12px 20px; display: flex; align-items: center; gap: 20px; flex-shrink: 0; }
   #header .run-title { font-size: 1.2rem; color: #c9a84c; }
   #header .run-meta { font-size: 0.85rem; color: #888; }
+  .live-badge { display: inline-block; font-size: 0.7rem; font-weight: 700; letter-spacing: 1px; color: #fff;
+    background: #e05c5c; border-radius: 4px; padding: 1px 6px; margin-right: 8px; vertical-align: middle;
+    animation: livepulse 1.6s ease-in-out infinite; }
+  @keyframes livepulse { 50% { opacity: .55; } }
+  .live-ago { margin-left: 12px; color: #e05c5c; }
   #header .back { margin-left: auto; font-size: 0.85rem; }
 
   #act-tabs { display: flex; gap: 4px; background: #16213e; padding: 0 20px 10px; border-bottom: 1px solid #c9a84c22; flex-shrink: 0; align-items: flex-end; }
@@ -125,18 +130,46 @@ function fmtTime(s) {
 const room = t => ROOM[t] || FALLBACK;
 
 // ── Load ───────────────────────────────────────────────────────────────────
-fetch('viewer.json', { credentials: 'same-origin' })
+// /runs/<id>/live shows a run in progress (refreshed every 15 s); everything else is a finished run.
+const LIVE = /\/live$/.test(location.pathname);
+const SOURCE = LIVE ? 'live.json' : 'viewer.json';
+fetch(SOURCE, { credentials: 'same-origin', cache: 'no-store' })
   .then(r => { if (!r.ok) throw new Error(r.status === 404 ? 'This run is not viewable yet.' : `Error ${r.status}`); return r.json(); })
-  .then(d => { data = d; init(); })
+  .then(d => { data = d; init(); if (LIVE && d.run && d.run.live) watchLive(d.run); })
   .catch(err => { $('run-title').textContent = err.message; });
+
+function watchLive(r) {
+  const tick = () => {
+    const ago = Math.max(0, Math.round(Date.now() / 1000 - (r.live_at || 0)));
+    $('live-ago').textContent = ago < 60 ? 'updated just now'
+      : ago < 3600 ? `updated ${Math.floor(ago / 60)} min ago` : `updated ${Math.floor(ago / 3600)} h ago`;
+  };
+  tick(); setInterval(tick, 5000);
+  // Reload when the player reaches a new room or finishes. The act shown is kept.
+  setInterval(() => {
+    fetch(SOURCE, { cache: 'no-store' }).then(x => x.ok ? x.json() : null).then(d => {
+      if (d && d.run && (d.run.live_at !== r.live_at || !d.run.live)) {
+        try { sessionStorage.setItem('live-act', String(currentAct)); } catch (e) {}
+        location.reload();
+      }
+    }).catch(() => {});
+  }, 15000);
+}
 
 function init() {
   const r = data.run || {};
-  const outcome = r.victory ? '👑 Victory' : (r.abandoned ? '🚪 Abandoned' : '💀 Defeat');
+  const outcome = r.live ? 'In progress' : (r.victory ? '👑 Victory' : (r.abandoned ? '🚪 Abandoned' : '💀 Defeat'));
   const character = (r.character || '').split('.').pop().replace(/_/g, ' ').toLowerCase().replace(/\b\w/g, c => c.toUpperCase());
   $('run-title').textContent = `${r.player || 'Player'} — ${character || 'Unknown'} — ${outcome}`;
   $('run-meta').textContent = [r.ascension ? `A${r.ascension}` : '', r.floors != null ? `Floor ${r.floors}` : '',
+    r.live && r.max_hp ? `HP ${r.hp}/${r.max_hp}` : '', r.live && r.gold != null ? `${r.gold} gold` : '',
     fmtTime(r.run_time), r.window_id || '', r.seed ? `Seed: ${r.seed}` : ''].filter(Boolean).join('  ·  ');
+  if (r.live) {
+    const badge = el('span', 'live-badge', 'LIVE');
+    const ago = el('span', 'live-ago'); ago.id = 'live-ago';
+    $('run-title').prepend(badge);
+    $('run-meta').append(ago);
+  }
   if (r.window_id && !location.pathname.startsWith('/admin/')) $('back-link').href = `/windows/${encodeURIComponent(r.window_id)}`;
   if (location.pathname.startsWith('/admin/')) { $('back-link').href = `/admin/windows/${encodeURIComponent(r.window_id || '')}`; $('back-link').textContent = '← Admin'; }
   document.title = `${r.player || 'Run'} · ${r.window_id || ''} · STS2 Ranked`;
@@ -159,8 +192,13 @@ function init() {
   const v = el('div', 'legend-item'); const vd = el('div', 'legend-dot'); vd.style.cssText = 'background:#888;border:2px solid #c9a84c';
   v.append(vd, document.createTextNode('Visited')); legend.appendChild(v);
 
-  // Open the last act the player reached.
+  // Open the last act the player reached (or, after a live refresh, the act that was being looked at).
   let last = 0; data.acts.forEach((a, i) => { if (a.reached) last = i; });
+  try {
+    const kept = sessionStorage.getItem('live-act');
+    sessionStorage.removeItem('live-act');
+    if (LIVE && kept != null && +kept < data.acts.length) last = +kept;
+  } catch (e) {}
   switchAct(last);
 }
 
@@ -274,7 +312,13 @@ function showFinalState() {
   const content = $('sidebar-content'); content.innerHTML = '';
   const r = data.run || {};
   const card = el('div', 'detail-card');
-  addRow(card, 'Result', r.victory ? 'Victory' : (r.abandoned ? 'Abandoned' : 'Defeat'), r.victory ? 'positive' : 'negative');
+  if (r.live) {
+    addRow(card, 'Result', 'In progress');
+    if (r.max_hp) addRow(card, 'HP', `${r.hp}/${r.max_hp}`);
+    if (r.gold != null) addRow(card, 'Gold', String(r.gold));
+  } else {
+    addRow(card, 'Result', r.victory ? 'Victory' : (r.abandoned ? 'Abandoned' : 'Defeat'), r.victory ? 'positive' : 'negative');
+  }
   addRow(card, 'Killed by', r.killed_by, 'negative');
   addRow(card, 'Floors', r.floors);
   addRow(card, 'Time', fmtTime(r.run_time));

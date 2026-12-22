@@ -28,14 +28,14 @@ internal static class MapCapturePatch
             }
             int act = __result.CurrentActIndex;
             var saved = act >= 0 && act < __result.Acts.Count ? __result.Acts[act].SavedMap : null;
-            if (saved == null)
+            if (saved != null)
             {
-                return;
+                string map = JsonSerializer.Serialize(saved, JsonSerializationUtility.GetTypeInfo<SerializableActMap>());
+                string visited = new JsonArray(__result.VisitedMapCoords
+                    .Select(c => (JsonNode?)new JsonObject { ["col"] = c.col, ["row"] = c.row }).ToArray()).ToJsonString();
+                RankedState.RecordAct(act, map, visited);
             }
-            string map = JsonSerializer.Serialize(saved, JsonSerializationUtility.GetTypeInfo<SerializableActMap>());
-            string visited = new JsonArray(__result.VisitedMapCoords
-                .Select(c => (JsonNode?)new JsonObject { ["col"] = c.col, ["row"] = c.row }).ToArray()).ToJsonString();
-            RankedState.RecordAct(act, map, visited);
+            RankedLive.OnSave(__result);
         }
         catch (Exception e)
         {

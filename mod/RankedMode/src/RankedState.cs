@@ -13,6 +13,12 @@ internal sealed class ActiveRun
     public string Seed = "";
     public string WindowId = "";
     public long StartedAt;
+
+    /// <summary>Times this run was continued from a save (the game's num_reloads should not exceed it).</summary>
+    public int Continues;
+
+    /// <summary>One entry per mid-combat resume attempt (see RankedResume), sent with the result.</summary>
+    public JsonArray ResumeLog = new();
 }
 
 internal sealed class PendingSubmission
@@ -89,6 +95,44 @@ internal static class RankedState
         }
     }
 
+    public static void CountContinue()
+    {
+        lock (Lock)
+        {
+            if (Active != null)
+            {
+                Active.Continues++;
+                Save();
+            }
+        }
+    }
+
+    public static void NoteResume(JsonObject entry)
+    {
+        lock (Lock)
+        {
+            if (Active != null)
+            {
+                Active.ResumeLog.Add(entry);
+                Save();
+            }
+        }
+    }
+
+    /// <summary>map_log payload for the server: {"acts": {"0": {"map": ..., "visited": [...]}}}, or null.</summary>
+    public static JsonObject? MapLogJson()
+    {
+        lock (Lock)
+        {
+            var acts = new JsonObject();
+            foreach (var (act, entry) in MapLog)
+            {
+                acts[act.ToString()] = new JsonObject { ["map"] = JsonNode.Parse(entry.Map), ["visited"] = JsonNode.Parse(entry.Visited) };
+            }
+            return acts.Count > 0 ? new JsonObject { ["acts"] = acts } : null;
+        }
+    }
+
     /// <summary>Queues a result for upload and clears the active run in one save.</summary>
     public static void EnqueueSubmission(string runId, string payload)
     {
@@ -160,6 +204,8 @@ internal static class RankedState
                         Seed = a["seed"]?.GetValue<string>() ?? "",
                         WindowId = a["window_id"]?.GetValue<string>() ?? "",
                         StartedAt = a["started_at"]?.GetValue<long>() ?? 0,
+                        Continues = a["continues"]?.GetValue<int>() ?? 0,
+                        ResumeLog = a["resume_log"] is JsonArray log0 ? (JsonArray)log0.DeepClone() : new JsonArray(),
                     };
                 }
                 if (root["map_log"] is JsonObject log)
@@ -219,6 +265,8 @@ internal static class RankedState
                         ["seed"] = Active.Seed,
                         ["window_id"] = Active.WindowId,
                         ["started_at"] = Active.StartedAt,
+                        ["continues"] = Active.Continues,
+                        ["resume_log"] = Active.ResumeLog.DeepClone(),
                     },
                 ["map_log"] = new JsonObject(MapLog.Select(kv => new KeyValuePair<string, JsonNode?>(
                     kv.Key.ToString(), new JsonObject { ["map"] = kv.Value.Map, ["visited"] = kv.Value.Visited }))),
