@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using System.Text.Json.Nodes;
 using System.Threading.Tasks;
+using RankedMode.Patches;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Runs;
@@ -26,6 +27,8 @@ internal static class RankedSubmitter
 
     public static void Submit(SerializableRun run, bool victory, bool abandoned)
     {
+        // Let the last map capture (from the run-end save) finish so the map log is complete.
+        RankedCapture.Drain(TimeSpan.FromSeconds(3));
         var active = RankedState.Active;
         if (active == null || run.SerializableRng?.Seed != active.Seed)
         {

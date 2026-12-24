@@ -10,7 +10,7 @@ namespace RankedMode;
 /// <summary>
 /// Live view (0.5.0): every time the game saves the ranked run (each room), send a snapshot to the server so the
 /// website can show the run in progress. The seed is removed first. Snapshots are best effort: a failed send is
-/// simply replaced by the next one.
+/// simply replaced by the next one. Called on a background thread (see RankedCapture).
 /// </summary>
 internal static class RankedLive
 {
@@ -25,7 +25,7 @@ internal static class RankedLive
     public static void OnSave(SerializableRun run)
     {
         var active = RankedState.Active;
-        if (active == null || run.SerializableRng?.Seed != active.Seed || RankedResume.Resuming)
+        if (active == null || run.SerializableRng?.Seed != active.Seed)
         {
             return;
         }
