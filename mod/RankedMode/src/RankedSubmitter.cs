@@ -91,7 +91,7 @@ internal static class RankedSubmitter
                     RankedState.RemovePending(pending);
                     bool valid = res["valid"]?.GetValue<bool>() ?? false;
                     string msg = valid
-                        ? $"Ranked result submitted: rank #{res["rank"]}"
+                        ? "Ranked result submitted"
                         : $"Ranked result submitted but flagged ({string.Join(", ", (res["flags"] as JsonArray ?? new JsonArray()).Select(f => f?.ToString()))})";
                     Log.Info("[RankedMode] " + msg);
                     if (showToast)
