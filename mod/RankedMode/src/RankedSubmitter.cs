@@ -96,11 +96,8 @@ internal static class RankedSubmitter
                     string msg = valid
                         ? "Ranked result submitted"
                         : $"Ranked result submitted but flagged ({string.Join(", ", (res["flags"] as JsonArray ?? new JsonArray()).Select(f => f?.ToString()))})";
+                    // Logged only: no on-screen text when a run is submitted.
                     Log.Info("[RankedMode] " + msg);
-                    if (showToast)
-                    {
-                        RankedUi.Toast(msg);
-                    }
                 }
                 catch (RankedApiException e) when (e.Status is >= 400 and < 500)
                 {
